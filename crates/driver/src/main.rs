@@ -807,22 +807,44 @@ fn python_framework_prefix(python: &str) -> Option<String> {
     (!p.is_empty()).then_some(p)
 }
 
-/// The folder of the build interpreter's shared libpython when the dynamic loader wouldn't
-/// find it by itself (a python-build-standalone/uv/pyenv/conda install, not the system's).
-/// Without an rpath the binary, compiled against that interpreter, would load the system's
-/// `libpython3.x.so` instead: another build (Debian's is not PGO-optimized and runs Python
-/// code ~20% slower) and possibly another patch release.
-fn python_private_libdir(python: &str) -> Option<String> {
-    let out = Command::new(python)
-        .args(["-c", "import sysconfig as s; print(s.get_config_var('Py_ENABLE_SHARED') or 0); print(s.get_config_var('LIBDIR') or '')"])
-        .output()
-        .ok()?;
+/// `build.rs` lines that link the build interpreter's libpython the way that interpreter
+/// itself is linked (Linux):
+///
+/// * a static interpreter (`Py_ENABLE_SHARED = 0`, with its `libpython3.x.a`, such as one made
+///   by `scripts/build_static_python.sh`): the archive is linked into the binary, as `python3`
+///   is built. Distribution `libpython3.x.so` builds are usually not PGO-optimized (Debian's
+///   runs Python code ~35% slower than its own static `python3`). The binary is linked as a
+///   non-PIE executable (CPython's static objects aren't position-independent, as in `python3`)
+///   and exports the C API, so the stdlib's extension modules (`lib-dynload/*.so`) load.
+/// * a shared libpython outside the system folders (uv, python-build-standalone, pyenv,
+///   conda): an rpath to it. Without one the binary, compiled against that interpreter, would
+///   load the system's `libpython3.x.so` at run time: another build, maybe another release.
+fn python_link_lines(python: &str) -> Vec<String> {
+    const QUERY: &str = "import sysconfig as s\nfor k in ('Py_ENABLE_SHARED', 'LIBDIR', 'LIBPL', 'LIBRARY', 'LIBS', 'SYSLIBS'):\n    print(s.get_config_var(k) or '')";
+    let Ok(out) = Command::new(python).args(["-c", QUERY]).output() else { return vec![] };
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let mut lines = text.lines();
-    let shared = lines.next()?.trim() == "1";
-    let dir = lines.next()?.trim().to_string();
-    let system = ["/usr/lib", "/lib", "/usr/lib64", "/lib64"].iter().any(|d| dir == *d || dir.starts_with(&format!("{d}/")));
-    (shared && !dir.is_empty() && !system && Path::new(&dir).is_dir()).then_some(dir)
+    let v: Vec<&str> = text.lines().map(str::trim).collect();
+    let [shared, libdir, libpl, library, libs, syslibs] = v[..] else { return vec![] };
+    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    if shared != "1" {
+        let archive = [libdir, libpl].iter().map(|d| Path::new(d).join(library)).find(|p| library.ends_with(".a") && p.is_file());
+        let Some(archive) = archive else { return vec![] };
+        let dir = archive.parent().unwrap().display().to_string();
+        let mut lines = vec![
+            format!("cargo:rustc-link-search=native={}", quote(&dir)),
+            "cargo:rustc-link-arg-bins=-no-pie".to_string(),
+            "cargo:rustc-link-arg-bins=-Wl,--export-dynamic".to_string(),
+        ];
+        for flag in libs.split_whitespace().chain(syslibs.split_whitespace()).filter(|f| f.starts_with("-l")) {
+            lines.push(format!("cargo:rustc-link-arg-bins={}", quote(flag)));
+        }
+        return lines;
+    }
+    let system = ["/usr/lib", "/lib", "/usr/lib64", "/lib64"].iter().any(|d| libdir == *d || libdir.starts_with(&format!("{d}/")));
+    if !libdir.is_empty() && !system && Path::new(libdir).is_dir() {
+        return vec![format!("cargo:rustc-link-arg=-Wl,-rpath,{}", quote(libdir))];
+    }
+    vec![]
 }
 
 fn write_project(o: &Opts, py: &str, module: &pyrock_ir::Module, c: &Compiled, out: &Path, file_name: &str) -> Result<(), String> {
@@ -834,21 +856,21 @@ fn write_project(o: &Opts, py: &str, module: &pyrock_ir::Module, c: &Compiled, o
     // macOS framework Pythons (Xcode's /usr/bin/python3) are linked as
     // `@rpath/Python3.framework/...`: the binary needs an rpath to the folder
     // that holds the framework.
-    let framework_prefix = if !c.plan.uses_python {
-        None
+    let link_lines: Vec<String> = if !c.plan.uses_python {
+        vec![]
     } else if cfg!(target_os = "macos") {
-        python_framework_prefix(&o.python)
+        python_framework_prefix(&o.python).map(|p| format!("cargo:rustc-link-arg=-Wl,-rpath,{}", p.replace('\\', "\\\\").replace('"', "\\\""))).into_iter().collect()
     } else if cfg!(target_os = "linux") {
-        python_private_libdir(&o.python)
+        python_link_lines(&o.python)
     } else {
-        None
+        vec![]
     };
     let mut build_rs = emitted.build_rs.clone();
-    if let Some(prefix) = &framework_prefix {
-        let line = format!("    println!(\"cargo:rustc-link-arg=-Wl,-rpath,{}\");\n", prefix.replace('\\', "\\\\").replace('"', "\\\""));
+    if !link_lines.is_empty() {
+        let lines: String = link_lines.iter().map(|l| format!("    println!(\"{l}\");\n")).collect();
         build_rs = Some(match build_rs {
-            Some(b) => b.replacen("fn main() {\n", &format!("fn main() {{\n{line}"), 1),
-            None => format!("// Generated by pyrock: finds the build interpreter's libpython at run time.\nfn main() {{\n{line}}}\n"),
+            Some(b) => b.replacen("fn main() {\n", &format!("fn main() {{\n{lines}"), 1),
+            None => format!("// Generated by pyrock: links the build interpreter's libpython as that interpreter is linked.\nfn main() {{\n{lines}}}\n"),
         });
     }
     let build_deps = if emitted.build_rs.is_some() { "\n[build-dependencies]\ncc = \"1\"\n" } else { "" };

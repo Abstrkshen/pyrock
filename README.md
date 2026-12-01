@@ -114,7 +114,7 @@ Options:
 | `--mode native-only` | Every boundary is an error instead. The executable doesn't link libpython and needs no Python to run |
 | `--release` | Optimized build (Cargo's release profile) |
 | `--fast-float` | `x ** 2` and `x ** 3` on floats become multiplications instead of calls to the C library's `pow`. Faster (8.4x CPython instead of 4.6x on a game simulation), but the last bit can differ from CPython: on glibc, `pow(x, 2)` and `x * x` disagree for about 0.06% of inputs. Overflow still raises. Recorded as `float_semantics` in `pyrock-report.json` |
-| `--python PATH` | The interpreter used to parse, to embed, and whose `sys.path` the program sees. Pass a virtualenv's `python` to use its packages. The binary loads that interpreter's own `libpython` (an rpath is recorded when it isn't in a system folder). Code that runs in CPython is ~20% faster with a PGO/LTO-built interpreter such as uv's or python-build-standalone's than with Debian/Ubuntu's `libpython3.x.so` |
+| `--python PATH` | The interpreter used to parse, to embed, and whose `sys.path` the program sees. Pass a virtualenv's `python` to use its packages. The binary loads that interpreter's own `libpython` (an rpath is recorded when it isn't in a system folder). Code that runs in CPython is ~20% faster with a PGO/LTO-built interpreter such as uv's or python-build-standalone's than with Debian/Ubuntu's `libpython3.x.so`. A static interpreter (`Py_ENABLE_SHARED = 0`, e.g. one from `scripts/build_static_python.sh`) is linked into the binary instead, as `python3` itself is (see below) |
 | `--out DIR` | Where `emit`/`build` write the Cargo project (default `.pyrock/<name>/` next to the source) |
 | `--compile auto` | `run`: compile the program only if at least `--min-native-share` (default 0.5) of its functions compile natively; otherwise run it with the interpreter (`python file.py`). Code that mostly calls into CPython (Markdown, tabulate) gets no faster compiled and can get slower, so this never makes a program slower than CPython. The decision is cached like a build. Default `--compile always` |
 | `--min-native-share X` | `run --compile auto`: the share of functions (0 to 1) that must be native |
@@ -146,6 +146,24 @@ runs reuse that decision until a source file changes:
 ```
 pyrock: running app.py in python3: 0 of 1 functions compile natively, below min-native-share = 0.5 ([run] compile = "auto" in /path/pyrock.toml)
 ```
+
+**Static CPython.** A hybrid binary runs its bridged code and fallback modules in the CPython
+it embeds, and how that CPython is built matters: Debian/Ubuntu's `libpython3.12.so` is not
+PGO-optimized, so Python-Markdown ran at 0.80x of `python3` in a pyrock binary. Build a
+static, PGO+LTO-optimized CPython once (nothing is downloaded; give it a source tree):
+
+```sh
+scripts/build_static_python.sh ~/src/Python-3.12.16 ~/.local/share/pyrock/cpython-3.12.16-static
+```
+
+and point pyrock at it (`--python .../bin/python3`, or `python = ".../bin/python3"` in
+`pyrock.toml`). pyrock sees `Py_ENABLE_SHARED = 0` and links its `libpython3.12.a` into the
+binary, as `python3` is linked: no `libpython*.so` dependency, the C API exported so the
+stdlib's extension modules load, and a non-PIE executable (CPython's static objects aren't
+position-independent, as in `python3` itself). Python-Markdown then runs at 1.0x of
+`python3` (0.63 s against 0.63-0.66 s, from 0.80 s). Stdlib modules whose development headers
+were missing when it was built (`ctypes`, `bz2`, `lzma`, `sqlite3`, ...) are absent from it;
+the script lists the Debian packages that provide them.
 
 **What you get.** `.pyrock/<name>/` holds the generated `Cargo.toml` and `src/main.rs`
 (readable Rust, one function per specialization, each with a comment pointing at its

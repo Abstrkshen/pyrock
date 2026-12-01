@@ -417,3 +417,33 @@ fn config_compile_auto() {
     assert_eq!(bad.status.code(), Some(2));
     assert!(text(&bad.stderr).contains("unknown field `min-native-shar`"), "{}", text(&bad.stderr));
 }
+
+/// A static interpreter (`scripts/build_static_python.sh`) is linked into the binary: no
+/// `libpython*.so` dependency, the same output as that interpreter, and the stdlib's
+/// extension modules (`lib-dynload`, which need the exported C API) still import.
+/// Runs only when `PYROCK_TEST_STATIC_PYTHON` names such an interpreter.
+#[test]
+fn static_python() {
+    let Ok(py) = std::env::var("PYROCK_TEST_STATIC_PYTHON") else {
+        eprintln!("skipped: set PYROCK_TEST_STATIC_PYTHON to a static CPython (scripts/build_static_python.sh)");
+        return;
+    };
+    let dir = root().join("target/pyrock-tests/static-python");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.py");
+    std::fs::write(
+        &main,
+        "import json\nimport math\nimport struct\nimport hashlib\n\n\ndef total(n):\n    s = 0.0\n    for i in range(n):\n        s += math.sqrt(i)\n    return s\n\n\ndata = json.loads('{\"n\": 1000}')\nprint(round(total(data[\"n\"]), 6), struct.pack(\"<i\", 7).hex(), hashlib.sha256(b\"x\").hexdigest()[:12])\n",
+    )
+    .unwrap();
+    let build = pyrock().arg("build").arg(&main).arg("--python").arg(&py).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let exe = String::from_utf8_lossy(&build.stdout).trim().to_string();
+    let ldd = Command::new("ldd").arg(&exe).output().unwrap();
+    assert!(!String::from_utf8_lossy(&ldd.stdout).contains("libpython"), "linked statically:\n{}", String::from_utf8_lossy(&ldd.stdout));
+    let native = Command::new(&exe).output().unwrap();
+    let cpython = Command::new(&py).arg(&main).output().unwrap();
+    assert!(native.status.success(), "{}", String::from_utf8_lossy(&native.stderr));
+    assert_eq!(String::from_utf8_lossy(&native.stdout), String::from_utf8_lossy(&cpython.stdout));
+}

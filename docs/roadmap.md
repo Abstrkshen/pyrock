@@ -1310,3 +1310,27 @@ From `.ignore/gaps/TO-PYROCK-DEV.md`, written while making the first video.
 * Still slower than CPython per bridged operation: a generic C-API `getattr` is about 44 ns
   against a few ns for CPython's specialized, cached attribute load. Closing that needs
   per-site inline caches.
+
+### Static libpython (2026-12-01)
+
+* `--python` naming a static interpreter (`Py_ENABLE_SHARED = 0` with its
+  `libpython3.x.a`) links that archive into the binary, as `python3` is linked: the archive's
+  folder on the search path, `-no-pie` (CPython's static objects aren't position-independent),
+  `--export-dynamic` (the stdlib's `lib-dynload` extension modules call the C API from the
+  executable) and the interpreter's own `LIBS`/`SYSLIBS`. Linux only. Shared interpreters are
+  unchanged (rpath to a non-system `LIBDIR`).
+* `scripts/build_static_python.sh SOURCE PREFIX` builds one from a CPython source tree with
+  `--disable-shared --enable-optimizations --with-lto` (no download). CPython 3.12.16 built
+  this way first left `ctypes`, `bz2`, `lzma`, `curses`, `dbm`, `uuid`, `readline` and
+  `tkinter` out for lack of headers; with the Debian `-dev` packages the script lists, the
+  rebuild took 474 s on 14 jobs and built every optional module but the deprecated `nis`. A
+  pyrock binary linked against it runs `ctypes`, `sqlite3`, `bz2`, `lzma` and `uuid` with the
+  same output as the interpreter.
+* Python-Markdown, 30 conversions, measured side by side: system `python3` 0.63-0.66 s,
+  pyrock with Debian's shared libpython 0.79-0.80 s, pyrock with the static PGO libpython
+  0.63-0.64 s (the static interpreter itself: 0.65-0.66 s). `bench --python` against that
+  interpreter: 1.01x.
+* `static_python` test: no `libpython*.so` in `ldd`, output identical, `hashlib`/`math`/
+  `struct` from `lib-dynload` import. It runs when `PYROCK_TEST_STATIC_PYTHON` names a static
+  interpreter and is skipped otherwise.
+
