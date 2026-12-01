@@ -1,0 +1,102 @@
+{
+ "name": "pyrock-runtimes",
+ "task": "run-python-program",
+ "description": "The same Python programs run by CPython and by pyrock binaries (shared libpython, static libpython, standalone, run --compile auto). Reference: python3's stdout; latency is the program's wall time including startup.",
+ "meta": {
+  "unit": "program run",
+  "python": "3.12"
+ },
+ "dataset": "dataset.jsonl",
+ "targets": [
+  {
+   "name": "python3",
+   "method": "python3",
+   "kind": "command",
+   "schema": "argv",
+   "task": "run",
+   "params": {
+    "cmd": "{input.python}"
+   },
+   "env_inherit": [
+    "PATH",
+    "HOME"
+   ],
+   "env": {},
+   "timeout_sec": 300,
+   "concurrency": 1
+  },
+  {
+   "name": "pyrock-shared",
+   "method": "pyrock-shared",
+   "kind": "command",
+   "schema": "argv",
+   "task": "run",
+   "params": {
+    "cmd": "{input.shared}"
+   },
+   "env_inherit": [
+    "PATH",
+    "HOME"
+   ],
+   "env": {},
+   "timeout_sec": 300,
+   "concurrency": 1
+  },
+  {
+   "name": "pyrock-static",
+   "method": "pyrock-static",
+   "kind": "command",
+   "schema": "argv",
+   "task": "run",
+   "params": {
+    "cmd": "{input.static}"
+   },
+   "env_inherit": [
+    "PATH",
+    "HOME"
+   ],
+   "env": {},
+   "timeout_sec": 300,
+   "concurrency": 1
+  },
+  {
+   "name": "pyrock-standalone",
+   "method": "pyrock-standalone",
+   "kind": "command",
+   "schema": "argv",
+   "task": "run",
+   "params": {
+    "cmd": "{input.standalone}"
+   },
+   "env_inherit": [],
+   "env": {},
+   "timeout_sec": 300,
+   "concurrency": 1
+  },
+  {
+   "name": "pyrock-auto",
+   "method": "pyrock-auto",
+   "kind": "command",
+   "schema": "argv",
+   "task": "run",
+   "params": {
+    "cmd": "{input.auto}"
+   },
+   "env_inherit": [
+    "PATH",
+    "HOME"
+   ],
+   "env": {},
+   "timeout_sec": 300,
+   "concurrency": 1
+  }
+ ],
+ "metrics": [
+  {
+   "metric": "exact_match",
+   "output": "text",
+   "reference": "text",
+   "as": "correct"
+  }
+ ]
+}

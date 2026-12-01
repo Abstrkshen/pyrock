@@ -1363,3 +1363,15 @@ From `.ignore/gaps/TO-PYROCK-DEV.md`, written while making the first video.
   CPython-run module import, no libpython/OpenSSL/SQLite in `ldd`; a shared interpreter is
   refused.
 
+### Runtime benchmarks with autobench (2026-12-01)
+
+* `benchmarks/runtimes/`: four programs (Python-Markdown, a native Collatz loop, a loop of
+  CPython calls, a loop passing a native list to CPython) run as `python3`, pyrock with the
+  shared libpython, with the static libpython, `--standalone` and `run --compile auto`, as an
+  autobench benchmark whose reference is python3's output. `prepare.sh` builds and checks the
+  variants (nothing downloaded; Python-Markdown comes from a local checkout), `report.py` prints
+  the per-program table. Run `20261201-094511`: all 100 runs correct; collatz ~23.6x in every
+  pyrock variant; markdown 0.81x shared, 0.99x static, 0.98x standalone; bridge loops 0.47x and
+  0.80x static; `--compile auto` 0.94x to 1.00x on the three it runs in python3. Results in
+  `benchmarks/runtimes/README.md`.
+

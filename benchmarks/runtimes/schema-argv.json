@@ -1,0 +1,5 @@
+{"id": "argv", "protocol": "command", "renders": {
+  "run": {"argv": ["/usr/bin/env", "--"],
+          "bind": [{"param": "cmd", "when": "set", "argv": ["{value...}"]}],
+          "params": ["cmd"], "stdout": "text",
+          "response": {"text": "$"}, "postprocess": {"text": ["trim"]}}}}

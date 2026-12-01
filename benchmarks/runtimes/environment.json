@@ -1,0 +1,3 @@
+{"id": "dev-linux-16cpu", "name": "Development machine (Linux x86_64, 16 CPUs)",
+ "description": "Ubuntu, GCC 13, Rust 1.96, CPython 3.12.3 (system) and 3.12.16 (static PGO+LTO), power profile balanced",
+ "meta": {"os": "linux", "arch": "x86_64", "cpus": 16, "fake": false, "tier": "dev"}}

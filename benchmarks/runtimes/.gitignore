@@ -1,0 +1,7 @@
+# Built by prepare.sh or written by autobench; machine-specific.
+apps/*/bin/
+apps/markdown/markdown/
+vendor/
+corpus.md
+dataset.jsonl
+.autobench/
