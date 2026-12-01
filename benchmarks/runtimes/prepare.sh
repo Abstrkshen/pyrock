@@ -18,7 +18,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 command -v pyrock >/dev/null || { echo "pyrock is not on PATH" >&2; exit 1; }
 [ -x "$STATIC_PY" ] || { echo "STATIC_PY=$STATIC_PY: no such interpreter (scripts/build_static_python.sh)" >&2; exit 1; }
 
-apps="collatz bridge_call bridge_list"
+apps="collatz nbody sieve wordfreq matmul fib_rec json_bridge bridge_call bridge_list"
 if [ -d "$MARKDOWN_SRC/markdown" ]; then
     rm -rf apps/markdown/markdown
     cp -r "$MARKDOWN_SRC/markdown" apps/markdown/markdown
@@ -46,7 +46,7 @@ for app in $apps; do
     python3 - "$app" "$expected" >> dataset.jsonl <<'PY'
 import json, sys
 app, expected = sys.argv[1], sys.argv[2]
-kind = {"markdown": "cpython-heavy", "collatz": "native", "bridge_call": "bridge", "bridge_list": "bridge"}[app]
+kind = {"markdown": "cpython-heavy", "collatz": "native", "nbody": "native", "sieve": "native", "wordfreq": "native", "matmul": "native", "fib_rec": "native", "json_bridge": "bridge", "bridge_call": "bridge", "bridge_list": "bridge"}[app]
 d = f"apps/{app}"
 print(json.dumps({"id": app, "tags": [kind], "reference": {"text": expected},
     "input": {"python": f"python3 {d}/main.py", "shared": f"{d}/bin/shared", "static": f"{d}/bin/static",

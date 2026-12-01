@@ -15,9 +15,19 @@ as the reference: every timed run is also checked for the right answer.
 | Record | Tag | Program |
 |---|---|---|
 | `markdown` | cpython-heavy | Python-Markdown converting this repository's README and `docs/imports.md` (40 KB) 30 times; the package runs in CPython |
-| `collatz` | native | longest Collatz chain below 300,000: pure native code |
+| `collatz` | native | longest Collatz chain below 300,000 |
+| `nbody` | native | 5-body float simulation, 200,000 steps, nested lists |
+| `sieve` | native | prime sieve to 8 million |
+| `wordfreq` | native | word counts in a dict over 1.5 million generated words, then a sort |
+| `matmul` | native | 300x300 float matrix product on nested lists |
+| `fib_rec` | native | recursive `fib(35)` as a class method |
+| `json_bridge` | bridge | 400 rounds of `json.dumps`/`json.loads` on 2,000 native dicts |
 | `bridge_call` | bridge | 3 million `operator.add` calls from a native loop |
 | `bridge_list` | bridge | 30,000 `statistics.fmean` calls on a 1,000-float native list |
+
+The score column (`correct`) is 1 for every target because each must print python3's output;
+the targets differ in **latency** (the program's wall time), shown per record and in the
+comparison. `report.py` turns the latencies into speedups.
 
 ## Running it
 
@@ -48,24 +58,30 @@ cache, so the numbers are steady-state runs, including process start.
 
 ## Results
 
-Run `20261201-094511-pyrock-runtimes`: pyrock 4eff48d, CPython 3.12.3 (Ubuntu) and a static
-CPython 3.12.16, Intel Core 7 240H (16 CPUs), load about 1, power profile balanced. All 100
-runs printed python3's output. Median of 5 repeats in ms, speedup against python3, and the
-spread (max - min) across repeats:
+Run `20261201-100256-pyrock-runtimes` (10 records, 5 repeats): Intel Core 7 240H (16 CPUs), CPython
+3.12.3 (Ubuntu) and a static CPython 3.12.16. Every run printed python3's output. Median in ms,
+speedup against python3, spread (max - min) across repeats:
 
 | Record | python3 | pyrock-shared | pyrock-static | pyrock-standalone | pyrock-auto |
 |---|---|---|---|---|---|
-| markdown | 512 ±1% | 630 (0.81x) ±3% | 517 (0.99x) ±4% | 525 (0.98x) ±2% | 510 (1.00x) ±2% |
-| collatz | 1561 ±1% | 66 (23.61x) ±17% | 66 (23.57x) ±13% | 66 (23.74x) ±10% | 67 (23.45x) ±11% |
-| bridge_call | 133 ±3% | 401 (0.33x) ±2% | 284 (0.47x) ±1% | 286 (0.46x) ±2% | 141 (0.94x) ±6% |
-| bridge_list | 133 ±2% | 179 (0.74x) ±2% | 167 (0.80x) ±4% | 172 (0.77x) ±6% | 136 (0.98x) ±5% |
+| markdown | 504 ±5% | 634 (0.79x) ±2% | 512 (0.99x) ±4% | 529 (0.95x) ±3% | 505 (1.00x) ±2% |
+| collatz | 1554 ±1% | 68 (22.92x) ±5% | 65 (24.05x) ±6% | 64 (24.15x) ±9% | 68 (22.95x) ±10% |
+| nbody | 774 ±10% | 111 (6.95x) ±16% | 116 (6.67x) ±14% | 115 (6.70x) ±4% | 118 (6.58x) ±9% |
+| sieve | 412 ±38% | 95 (4.33x) ±33% | 72 (5.76x) ±44% | 72 (5.73x) ±43% | 70 (5.90x) ±7% |
+| wordfreq | 431 ±4% | 309 (1.39x) ±5% | 302 (1.43x) ±2% | 306 (1.41x) ±4% | 305 (1.41x) ±2% |
+| matmul | 852 ±2% | 118 (7.25x) ±11% | 116 (7.37x) ±6% | 119 (7.15x) ±4% | 120 (7.12x) ±5% |
+| fib_rec | 1308 ±2% | 131 (9.99x) ±4% | 134 (9.76x) ±4% | 133 (9.81x) ±3% | 131 (9.97x) ±6% |
+| json_bridge | 725 ±3% | 1050 (0.69x) ±3% | 798 (0.91x) ±3% | 795 (0.91x) ±2% | 1053 (0.69x) ±1% |
+| bridge_call | 135 ±5% | 401 (0.34x) ±4% | 283 (0.48x) ±5% | 284 (0.47x) ±1% | 135 (1.00x) ±5% |
+| bridge_list | 135 ±16% | 184 (0.74x) ±4% | 173 (0.78x) ±7% | 175 (0.77x) ±3% | 137 (0.98x) ±3% |
 
-* Native code is about 24x faster however the binary is linked (the spread there is a few
-  milliseconds on a 66 ms run).
-* Code that runs in CPython: Ubuntu's shared libpython costs about 20% (markdown 0.81x); the
-  static PGO libpython removes it (0.99x), and the standalone single file runs the same.
-* Hot loops that call into CPython stay slower than CPython (0.47x and 0.80x with the static
-  libpython): each bridged operation costs more than the same operation inside CPython.
-* `--compile auto` compiled `collatz` and ran the other three in `python3` (0.94x to 1.00x): the
-  remaining cost is pyrock itself starting, checking its cache and starting `python3`, about
-  2-8 ms per run, which shows on programs this short.
+* Native programs run 1.4x (dict-heavy `wordfreq`) to 24x (`collatz`) faster, however the binary is
+  linked. `sieve` varied a lot between repeats (the spread is a few tens of ms).
+* Programs that run in CPython: Ubuntu's shared libpython costs about 20% (markdown 0.79x); the static
+  PGO libpython removes it, and the standalone single file runs the same.
+* Hot loops that call into CPython stay slower than CPython (0.47x to 0.91x with the static
+  libpython): each bridged operation costs more than inside CPython.
+* `--compile auto` ran `markdown`, `bridge_call` and `bridge_list` in `python3` (0.98x to 1.00x), and
+  compiled the other seven. It compiled `json_bridge` too (0.69x, same as the shared build): its
+  native share is above the default threshold even though the time goes to `json`. Lower
+  `min-native-share`-style tuning would not help here; the policy counts functions, not time.
