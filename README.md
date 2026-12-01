@@ -411,4 +411,5 @@ More documentation:
 * [docs/coverage.md](docs/coverage.md): how much of Python compiles, by construct and measured on real code
 * [docs/imports.md](docs/imports.md): how to import Python, Rust, C and CPython modules
 * [docs/how-it-works.md](docs/how-it-works.md): each compiler stage with real generated code
+* [docs/python-objects.md](docs/python-objects.md): where Python objects still appear (every boundary), why pyrock can't compile everything, the GIL and threads, what each costs and how to avoid it, with runnable examples
 * [docs/subset.md](docs/subset.md): the supported subset, known divergences and diagnostic codes

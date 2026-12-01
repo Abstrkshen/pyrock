@@ -143,6 +143,9 @@ through CPython under its absolute name (`pkg.base`) and the rest of the package
 inside functions and `try`/`if` blocks work (`try: import x` / `except ImportError: x = None`).
 `import *` is rejected. Full details and type tables are in [references/imports.md](references/imports.md).
 
+Where Python objects (CPython boundaries) still appear, what each costs, the GIL/threads limits and how to avoid them:
+`docs/python-objects.md` in the repo (runnable examples in `docs/examples/python-objects/`, checked by `verify.sh`).
+
 ## What compiles natively (short version)
 
 Native means plain Rust with no Python objects: functions (recursion, defaults, keyword

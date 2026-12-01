@@ -4,6 +4,11 @@ The release workflow puts a version's section at the top of its GitHub release n
 
 ## Unreleased
 
+- `docs/python-objects.md`: every place a program still works with Python objects (CPython boundaries), why pyrock
+  does not compile everything, what a crossing costs (measured), the GIL and threads (compiled code holds the GIL: four
+  threads take four times as long as one), and how to avoid each. 24 runnable examples in `docs/examples/python-objects/`;
+  `verify.sh` checks they still report the diagnostics the page shows.
+
 - `--standalone` (`build`, `run`; `standalone = true` in `pyrock.toml`): a hybrid program
   becomes one file that runs on a Linux x86_64 machine with no Python installed. The
   standard library and the packages the program imports are compiled to `.pyc`, zipped and
