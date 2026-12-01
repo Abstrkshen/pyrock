@@ -4,6 +4,46 @@ The release workflow puts a version's section at the top of its GitHub release n
 
 ## Unreleased
 
+- `--standalone` (`build`, `run`; `standalone = true` in `pyrock.toml`): a hybrid program
+  becomes one file that runs on a Linux x86_64 machine with no Python installed. The
+  standard library and the packages the program imports are compiled to `.pyc`, zipped and
+  appended to the executable, and the embedded interpreter starts isolated, importing only
+  from the binary itself (nothing is extracted). Needs a static interpreter with built-in
+  modules (`scripts/build_static_python.sh`); system libraries are linked from their static
+  archives, so the binary depends only on the C library. Packages with native extension
+  modules are refused. Python-Markdown as one 26 MB file runs at the speed of `python3`.
+- A static interpreter (`Py_ENABLE_SHARED = 0`) given with `--python` is linked into the
+  binary, as `python3` itself is. `scripts/build_static_python.sh SOURCE PREFIX` builds one
+  (PGO + LTO, stdlib C modules built in, no download). Code that runs in CPython inside a
+  pyrock binary then runs as fast as in `python3`: Python-Markdown went from 0.80x to 1.0x.
+- A binary built with `--python X` loads X's own `libpython` (an rpath is recorded when it
+  isn't in a system folder). Before, a uv or python-build-standalone build silently loaded
+  the system's `libpython3.x.so` at run time.
+- `pyrock.toml` in the program's folder or a parent sets defaults for `python`, `mode`,
+  `fast-float`, `release`, `standalone` and `[run] compile` / `min-native-share`; flags on
+  the command line win, and unknown keys are errors.
+- `run --compile auto` (or `[run] compile = "auto"`): a program that would mostly call into
+  CPython runs in the interpreter instead of being compiled, so it is never slower than
+  CPython. The decision is cached like a build.
+- Relative imports (`from .base import X`, `from . import util`, `from ..x import y`) of a
+  module that can't be compiled natively import it through CPython under its absolute name,
+  and the rest of the package stays native. Before, one such module made the whole package
+  fall back (P100). A module whose code type inference rejects (P301/P303 inside it) now
+  falls back the same way instead of failing the program.
+- The CPython bridge is faster. In-place operators (`+=`, ...) on Python objects called
+  `operator.iadd` through an import each time (about 1 us); they and every other operator
+  now use the C API directly. Attribute names are interned once per call site, calls use
+  vectorcall without building an argument tuple, and `obj.method(args)` is a single method
+  call. A loop calling a CPython function went from 1,405 ns to about 230 ns per iteration;
+  `d.get(k)` from 240 to 106 ns.
+- A native list passed to CPython repeatedly (`statistics.fmean(xs)` in a loop) is converted
+  once and reused while it and the Python copy are unchanged: 51 us to 10 us per call for
+  1,000 floats.
+- Rust and C functions taking `&[T]` / `&mut [T]` of numbers work directly on the memory of
+  an `array.array`, numpy array, `bytearray`, `bytes` or `memoryview` instead of copying it in
+  and writing it back: 1.7 s to 0.15 s for five passes over a million doubles.
+- Fix: generated code depended on hash order (comprehension temporaries), so the same
+  program could produce different Rust from run to run.
 - `pyrock run` keeps a compile cache. When the program, the files it imports and the
   build settings haven't changed since its last build, `run` starts that executable straight
   away, without parsing, inferring or calling Cargo. With `--no-wait`, a changed program

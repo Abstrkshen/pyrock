@@ -1334,3 +1334,32 @@ From `.ignore/gaps/TO-PYROCK-DEV.md`, written while making the first video.
   `struct` from `lib-dynload` import. It runs when `PYROCK_TEST_STATIC_PYTHON` names a static
   interpreter and is skipped otherwise.
 
+### Standalone hybrid binaries (2026-12-01)
+
+* `--standalone` / `standalone = true`: the Python code a hybrid program runs in CPython is
+  appended to the executable as a zip of unchecked-hash `.pyc` files (`bundle_python.py`,
+  run by the build interpreter: the stdlib without tests, IDLE, tkinter, turtledemo,
+  lib2to3, ensurepip and venv; packages and modules outside it found by `modulefinder`, each
+  package whole, with `.py` sources for tracebacks and data files for `importlib.resources`).
+  `rt::py::init_standalone` starts an isolated interpreter (`PyConfig_InitIsolatedConfig`,
+  `home` and `executable` = the binary, `sys.path` = the binary) that imports from the zip in
+  place. A package with native extension files is refused with their list.
+* `scripts/build_static_python.sh` now builds the stdlib's C modules into libpython3.x.a
+  (`MODULE_BUILDTYPE=static`, `_tkinter` disabled), installs the helper archives
+  `MODLIBS` names (libmpdec, HACL, expat) next to libpython and clears a previous install's
+  `lib-dynload`. 96 modules built in; rebuild 688 s.
+* Linking: `MODLIBS` is linked too; with `--standalone`, a system library with a static
+  archive is linked as `-l:libX.a` (not glibc's own libraries). Result: `ldd` shows only
+  `libc`, `libm`, `libgcc_s` and the loader.
+* PyO3 copies a static libpython into its compiled crate and Cargo kept a stale copy after
+  the interpreter was rebuilt in place (`ModuleNotFoundError: _struct`): `cargo_build` now
+  sets `PYO3_ENVIRONMENT_SIGNATURE` to the interpreter's identity, so its build script reruns.
+* `site` added the build interpreter's site-packages (derived from the prefix compiled into
+  libpython) when it existed on the running machine; `home` = the executable fixes that.
+* Python-Markdown as one file: 26 MB (4.5 MB Python, 545 modules), run from an empty folder
+  with `env -i`: identical output, 0.65 s against 0.63 s for `python3`. A small program starts
+  and finishes in 0.02-0.04 s. `standalone` test (with `PYROCK_TEST_STATIC_PYTHON`): copied
+  alone, empty environment, `sys.path` is only the binary, stdlib C modules and a local
+  CPython-run module import, no libpython/OpenSSL/SQLite in `ldd`; a shared interpreter is
+  refused.
+

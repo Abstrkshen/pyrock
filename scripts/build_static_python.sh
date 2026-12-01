@@ -40,10 +40,17 @@ rm -rf "$build"
 mkdir -p "$build"
 cd "$build"
 
+# The stdlib's C extension modules are compiled into libpython3.x.a (MODULE_BUILDTYPE=static)
+# instead of being separate lib-dynload/*.so files, so a binary that links the archive needs
+# no file of this installation for them: that is what `pyrock build --standalone` relies on.
+# _tkinter is left out: built in, every binary would depend on Tk and X11.
+mkdir -p Modules
+printf '%s\n' '# pyrock: extension modules are built in; no Tk in embedded binaries' '*disabled*' '_tkinter' > Modules/Setup.local
+
 # --disable-shared: libpython3.x.a only, linked into each binary like `python3` is.
 # --enable-optimizations --with-lto: profile-guided and link-time optimization (GCC writes
 #   fat LTO objects, so the archive also links without LTO).
-"$src/configure" \
+MODULE_BUILDTYPE=static "$src/configure" \
     --prefix="$prefix" \
     --disable-shared \
     --enable-optimizations \
@@ -51,7 +58,15 @@ cd "$build"
     --without-ensurepip \
     --disable-test-modules
 make -j"$jobs"
+# A previous install's extension modules would linger in lib-dynload (make install adds,
+# never removes); they are built in now.
+rm -rf "$prefix"/lib/python3.*/lib-dynload
 make install
+# Archives that built-in modules link besides libpython (libmpdec for decimal, HACL for
+# hashlib, expat for xml): MODLIBS names them relative to this build folder, which is
+# removed below, so they are kept next to libpython (LIBPL), where pyrock looks for them.
+libpl=$("$prefix/bin/python3" -c 'import sysconfig; print(sysconfig.get_config_var("LIBPL"))')
+find Modules -name '*.a' -exec cp {} "$libpl"/ \;
 rm -rf "$build"
 echo
 echo "Static CPython installed: $prefix/bin/python3"

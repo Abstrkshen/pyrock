@@ -41,6 +41,9 @@ pub struct EmitOptions {
     /// Poll the host's interrupt check in every loop (`rt::tick`), so a host's
     /// deadline or cancellation stops a compiled loop (library builds).
     pub interrupt_checks: bool,
+    /// The embedded interpreter imports only from the zip appended to the executable
+    /// (`pyrock build --standalone`), not from the build interpreter's installation.
+    pub standalone: bool,
 }
 
 pub fn emit(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[String]) -> Emitted {
@@ -51,7 +54,9 @@ pub fn emit_with(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[Strin
     let (mut out, source_map) = emit_core(prog, plan, file_name, opts, None);
     let m = prog.module;
     writeln!(out, "\nfn main() {{").unwrap();
-    if plan.uses_python {
+    if plan.uses_python && opts.standalone {
+        writeln!(out, "    rt::py::init_standalone({file_name:?});").unwrap();
+    } else if plan.uses_python {
         let paths: Vec<String> = py_paths.iter().map(|p| format!("{p:?}")).collect();
         writeln!(out, "    rt::py::init({file_name:?}, &[{}]);", paths.join(", ")).unwrap();
     }

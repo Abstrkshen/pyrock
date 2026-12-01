@@ -44,6 +44,10 @@ OPTIONS:
   --out DIR         where the generated Cargo project goes (default: .pyrock/<name>)
   --target T        build: a Rust target triple, e.g. wasm32-wasip1 for WebAssembly
                     (native-only programs; run the .wasm with a WASI runtime)
+  --standalone      build/run: one self-contained file that runs without any Python
+                    installed: the Python code it needs is appended to the binary and
+                    its embedded interpreter imports only from there. Needs a static
+                    interpreter (--python; see scripts/build_static_python.sh)
   --compile P       run: `always` (default) compiles every program; `auto` runs a
                     program in the interpreter instead when compiling it wouldn't
                     help (less than --min-native-share of its functions native)
@@ -87,6 +91,8 @@ struct Opts {
     passthrough: Vec<String>,
     compile: CompilePolicy,
     min_native_share: f64,
+    /// build/run: one self-contained file (Python code appended, interpreter isolated).
+    standalone: bool,
     /// The `pyrock.toml` that was applied, if any.
     config: Option<PathBuf>,
 }
@@ -124,6 +130,7 @@ fn parse_args() -> Result<Opts, String> {
         passthrough: vec![],
         compile: CompilePolicy::Always,
         min_native_share: 0.5,
+        standalone: false,
         config: None,
     };
     // Flags given on the command line; `pyrock.toml` fills in the others.
@@ -156,6 +163,10 @@ fn parse_args() -> Result<Opts, String> {
             "--fast-float" => {
                 o.fast_float = true;
                 given.push("fast-float");
+            }
+            "--standalone" => {
+                o.standalone = true;
+                given.push("standalone");
             }
             "--export-all" => o.export_all = true,
             "--export" => o.export.extend(args.next().ok_or("--export needs a value")?.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty())),
@@ -204,6 +215,9 @@ fn parse_args() -> Result<Opts, String> {
         }
         if let (Some(r), false) = (c.release, given.contains(&"release")) {
             o.release = r;
+        }
+        if let (Some(v), false) = (c.standalone, given.contains(&"standalone")) {
+            o.standalone = v;
         }
         if let (Some(p), false) = (c.run.compile, given.contains(&"compile")) {
             o.compile = config::parse_policy(&p)?;
@@ -254,7 +268,7 @@ fn main() -> ExitCode {
 }
 
 fn cache_settings(o: &Opts) -> cache::Settings<'_> {
-    cache::Settings { release: o.release, native_only: o.mode == Mode::NativeOnly, fast_float: o.fast_float, python: &o.python }
+    cache::Settings { release: o.release, native_only: o.mode == Mode::NativeOnly, fast_float: o.fast_float, python: &o.python, standalone: o.standalone }
 }
 
 /// Replace this process with `program`, so signals (`kill %1`, a service
@@ -370,6 +384,72 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
         }
     }
     run_forced(o, &file_name, &[])
+}
+
+/// The interpreter's file identity (path, size, modification time), as `PATH` resolves it.
+fn interpreter_signature(python: &str) -> String {
+    let path = if python.contains('/') {
+        Some(PathBuf::from(python))
+    } else {
+        std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(python)).find(|p| p.is_file()))
+    };
+    let Some(path) = path.and_then(|p| p.canonicalize().ok()) else { return python.to_string() };
+    match std::fs::metadata(&path) {
+        Ok(m) => {
+            let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            format!("{}:{}:{mtime}", path.display(), m.len())
+        }
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// `--standalone` needs an interpreter whose libpython is a static archive with the stdlib's
+/// C modules built in: the binary then reads nothing of the installation at run time.
+fn check_standalone_python(python: &str) -> Result<(), String> {
+    // Extension modules only available as lib-dynload/*.so (built-in ones win over a leftover
+    // file; CPython's xxlimited examples and test modules don't count).
+    const QUERY: &str = "import os, sys, sysconfig as s\nd = s.get_config_var('DESTSHARED') or ''\nprint(s.get_config_var('Py_ENABLE_SHARED') or 0)\nnames = [n.split('.')[0] for n in (os.listdir(d) if os.path.isdir(d) else []) if n.endswith('.so')]\nprint(sum(1 for n in names if n not in sys.builtin_module_names and not n.startswith(('xx', '_test', '_ctypes_test'))))";
+    let out = Command::new(python).args(["-I", "-c", QUERY]).output().map_err(|e| format!("{python}: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut lines = text.lines().map(str::trim);
+    let shared = lines.next() == Some("1");
+    let dynload: usize = lines.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let how = "build one with scripts/build_static_python.sh SOURCE PREFIX and pass --python PREFIX/bin/python3 (or set python = in pyrock.toml)";
+    if shared {
+        return Err(format!("--standalone needs a statically linked interpreter, and {python} uses a shared libpython: {how}"));
+    }
+    if dynload > 0 {
+        return Err(format!("--standalone needs an interpreter with the stdlib's C modules built in, and {python} loads {dynload} of them from lib-dynload/*.so: {how}"));
+    }
+    Ok(())
+}
+
+/// Bundle the Python code the program needs (`bundle_python.py`, run by the build
+/// interpreter) and append the zip to `exe`. Returns the bundled files outside the stdlib,
+/// for the compile cache.
+fn append_python_bundle(o: &Opts, root: &str, out_dir: &Path, exe: &Path) -> Result<Vec<PathBuf>, String> {
+    let script = out_dir.join("bundle_python.py");
+    std::fs::write(&script, include_str!("bundle_python.py")).map_err(|e| format!("{}: {e}", script.display()))?;
+    let zip = out_dir.join("python-bundle.zip");
+    let out = Command::new(&o.python).arg("-I").arg(&script).arg(&o.file).arg(root).arg(&zip).output().map_err(|e| format!("{}: {e}", o.python))?;
+    if !out.status.success() {
+        return Err(format!("bundling the Python code failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("bundle report: {e}"))?;
+    let list = |k: &str| -> Vec<String> { report[k].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect() };
+    let native = list("native");
+    if !native.is_empty() {
+        return Err(format!(
+            "--standalone can't bundle packages with native extension modules (they can't be imported from inside the binary):\n  {}",
+            native.join("\n  ")
+        ));
+    }
+    let bytes = std::fs::read(&zip).map_err(|e| format!("{}: {e}", zip.display()))?;
+    let mut f = std::fs::OpenOptions::new().append(true).open(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    std::io::Write::write_all(&mut f, &bytes).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let _ = std::fs::remove_file(&zip);
+    eprintln!("pyrock: standalone: {} Python modules appended ({} KB)", report["modules"], bytes.len() / 1024);
+    Ok(list("files").into_iter().map(PathBuf::from).collect())
 }
 
 /// What `--compile auto` decides from: how much of the program compiles natively.
@@ -531,14 +611,21 @@ fn run_forced(o: &Opts, file_name: &str, forced: &[(String, String)]) -> Result<
                 }
             }
             let out_dir = o.out.clone().unwrap_or_else(|| default_out(&o.file));
+            // A native-only program is self-contained already: `--standalone` changes nothing.
+            let bundle = o.standalone && c.plan.uses_python && o.target.is_none();
+            if bundle {
+                check_standalone_python(&o.python)?;
+            }
             write_project(o, &parsed.python_version, &module, &c, &out_dir, file_name)?;
             if o.cmd == "emit" {
                 println!("wrote {}", out_dir.display());
                 return Ok(ExitCode::SUCCESS);
             }
             let exe = cargo_build(&out_dir, o.release, true, &o.python, o.target.as_deref())?;
+            let bundled = if bundle { append_python_bundle(o, &module.root_dir, &out_dir, &exe)? } else { vec![] };
             if o.target.is_none() {
                 let mut sources: Vec<PathBuf> = module.files().into_iter().map(PathBuf::from).collect();
+                sources.extend(bundled);
                 for x in &module.externs {
                     sources.push(PathBuf::from(&x.path));
                     sources.extend(x.header.iter().map(PathBuf::from));
@@ -585,7 +672,7 @@ fn lib(o: &Opts, module: &pyrock_ir::Module, c: &Compiled, file_name: &str) -> R
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
         p.parent().unwrap_or(Path::new(".")).join(".pyrock").join(format!("{stem}-lib"))
     });
-    let opts = pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float, interrupt_checks: true };
+    let opts = pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float, interrupt_checks: true, standalone: false };
     let (emitted, exports, skipped) = pyrock_codegen_rust::emit_lib(&c.prog, &c.plan, file_name, &units, opts);
     std::fs::create_dir_all(out.join("src")).map_err(|e| e.to_string())?;
     let rt = runtime_path()?;
@@ -807,6 +894,12 @@ fn python_framework_prefix(python: &str) -> Option<String> {
     (!p.is_empty()).then_some(p)
 }
 
+/// Libraries of the C library itself: always linked dynamically (a static glibc can't load
+/// anything and warns on `dlopen`/NSS use).
+const GLIBC_LIBS: &[&str] = &["c", "m", "dl", "pthread", "rt", "util"];
+/// Where a standalone build looks for system libraries' static archives (`libssl.a`, ...).
+const STATIC_LIB_DIRS: &[&str] = &["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/usr/local/lib"];
+
 /// `build.rs` lines that link the build interpreter's libpython the way that interpreter
 /// itself is linked (Linux):
 ///
@@ -819,12 +912,12 @@ fn python_framework_prefix(python: &str) -> Option<String> {
 /// * a shared libpython outside the system folders (uv, python-build-standalone, pyenv,
 ///   conda): an rpath to it. Without one the binary, compiled against that interpreter, would
 ///   load the system's `libpython3.x.so` at run time: another build, maybe another release.
-fn python_link_lines(python: &str) -> Vec<String> {
-    const QUERY: &str = "import sysconfig as s\nfor k in ('Py_ENABLE_SHARED', 'LIBDIR', 'LIBPL', 'LIBRARY', 'LIBS', 'SYSLIBS'):\n    print(s.get_config_var(k) or '')";
+fn python_link_lines(python: &str, standalone: bool) -> Vec<String> {
+    const QUERY: &str = "import sysconfig as s\nfor k in ('Py_ENABLE_SHARED', 'LIBDIR', 'LIBPL', 'LIBRARY', 'LIBS', 'SYSLIBS', 'MODLIBS'):\n    print(s.get_config_var(k) or '')";
     let Ok(out) = Command::new(python).args(["-c", QUERY]).output() else { return vec![] };
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let v: Vec<&str> = text.lines().map(str::trim).collect();
-    let [shared, libdir, libpl, library, libs, syslibs] = v[..] else { return vec![] };
+    let [shared, libdir, libpl, library, libs, syslibs, modlibs] = v[..] else { return vec![] };
     let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     if shared != "1" {
         let archive = [libdir, libpl].iter().map(|d| Path::new(d).join(library)).find(|p| library.ends_with(".a") && p.is_file());
@@ -835,8 +928,38 @@ fn python_link_lines(python: &str) -> Vec<String> {
             "cargo:rustc-link-arg-bins=-no-pie".to_string(),
             "cargo:rustc-link-arg-bins=-Wl,--export-dynamic".to_string(),
         ];
-        for flag in libs.split_whitespace().chain(syslibs.split_whitespace()).filter(|f| f.starts_with("-l")) {
-            lines.push(format!("cargo:rustc-link-arg-bins={}", quote(flag)));
+        // The libraries of the extension modules built into the archive (MODLIBS: OpenSSL,
+        // libffi, zlib, ...), then the interpreter's own (LIBS, SYSLIBS).
+        let flags: Vec<&str> = modlibs.split_whitespace().chain(libs.split_whitespace()).chain(syslibs.split_whitespace()).collect();
+        for flag in &flags {
+            if let Some(dir) = flag.strip_prefix("-L") {
+                lines.push(format!("cargo:rustc-link-search=native={}", quote(dir)));
+            }
+        }
+        // Archives of built-in modules (`Modules/_decimal/libmpdec/libmpdec.a`, relative to the
+        // interpreter's build folder): installed next to libpython by build_static_python.sh.
+        for flag in flags.iter().filter(|f| f.ends_with(".a")) {
+            let p = Path::new(flag);
+            let found = if p.is_absolute() && p.is_file() {
+                Some(p.to_path_buf())
+            } else {
+                p.file_name().and_then(|n| [libpl, libdir].iter().map(|d| Path::new(d).join(n)).find(|q| q.is_file()))
+            };
+            if let Some(a) = found {
+                lines.push(format!("cargo:rustc-link-arg-bins={}", quote(&a.display().to_string())));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for flag in flags.iter().filter(|f| f.starts_with("-l")) {
+            if !seen.insert(*flag) {
+                continue;
+            }
+            // Standalone: link a library's static archive when there is one, so the binary
+            // needs nothing but the C library on the machine it runs on.
+            let lib = &flag[2..];
+            let static_archive = standalone && !GLIBC_LIBS.contains(&lib) && STATIC_LIB_DIRS.iter().any(|d| Path::new(d).join(format!("lib{lib}.a")).is_file());
+            let flag = if static_archive { format!("-l:lib{lib}.a") } else { flag.to_string() };
+            lines.push(format!("cargo:rustc-link-arg-bins={}", quote(&flag)));
         }
         return lines;
     }
@@ -849,7 +972,7 @@ fn python_link_lines(python: &str) -> Vec<String> {
 
 fn write_project(o: &Opts, py: &str, module: &pyrock_ir::Module, c: &Compiled, out: &Path, file_name: &str) -> Result<(), String> {
     let py_paths = if c.plan.uses_python { python_paths(&o.python, &module.root_dir) } else { vec![] };
-    let emitted = pyrock_codegen_rust::emit_with(&c.prog, &c.plan, file_name, &py_paths, pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float, ..Default::default() });
+    let emitted = pyrock_codegen_rust::emit_with(&c.prog, &c.plan, file_name, &py_paths, pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float, standalone: o.standalone, ..Default::default() });
     std::fs::create_dir_all(out.join("src")).map_err(|e| e.to_string())?;
     let rt = runtime_path()?;
     let features = if c.plan.uses_python { ", features = [\"python\"]" } else { "" };
@@ -861,7 +984,7 @@ fn write_project(o: &Opts, py: &str, module: &pyrock_ir::Module, c: &Compiled, o
     } else if cfg!(target_os = "macos") {
         python_framework_prefix(&o.python).map(|p| format!("cargo:rustc-link-arg=-Wl,-rpath,{}", p.replace('\\', "\\\\").replace('"', "\\\""))).into_iter().collect()
     } else if cfg!(target_os = "linux") {
-        python_link_lines(&o.python)
+        python_link_lines(&o.python, o.standalone)
     } else {
         vec![]
     };
@@ -939,6 +1062,10 @@ fn cargo_build(out: &Path, release: bool, quiet: bool, python: &str, triple: Opt
     let mut cmd = Command::new(cargo_bin());
     // PyO3 links against the same interpreter that parsed the program.
     cmd.arg("build").arg("--manifest-path").arg(out.join("Cargo.toml")).env("CARGO_TARGET_DIR", &target).env("PYO3_PYTHON", python);
+    // PyO3 copies a static interpreter's libpython3.x.a into its own compiled crate. Its
+    // build script reruns when this changes, so an interpreter rebuilt in place (same path,
+    // new libpython) is relinked instead of a stale archive kept in Cargo's cache.
+    cmd.env("PYO3_ENVIRONMENT_SIGNATURE", interpreter_signature(python));
     // Source paths compiled into the binary (panic locations in the runtime,
     // the standard library and dependencies) show the home directory as `~`,
     // so a shared binary doesn't carry the user name. Cargo appends this to

@@ -116,6 +116,7 @@ Options:
 | `--fast-float` | `x ** 2` and `x ** 3` on floats become multiplications instead of calls to the C library's `pow`. Faster (8.4x CPython instead of 4.6x on a game simulation), but the last bit can differ from CPython: on glibc, `pow(x, 2)` and `x * x` disagree for about 0.06% of inputs. Overflow still raises. Recorded as `float_semantics` in `pyrock-report.json` |
 | `--python PATH` | The interpreter used to parse, to embed, and whose `sys.path` the program sees. Pass a virtualenv's `python` to use its packages. The binary loads that interpreter's own `libpython` (an rpath is recorded when it isn't in a system folder). Code that runs in CPython is ~20% faster with a PGO/LTO-built interpreter such as uv's or python-build-standalone's than with Debian/Ubuntu's `libpython3.x.so`. A static interpreter (`Py_ENABLE_SHARED = 0`, e.g. one from `scripts/build_static_python.sh`) is linked into the binary instead, as `python3` itself is (see below) |
 | `--out DIR` | Where `emit`/`build` write the Cargo project (default `.pyrock/<name>/` next to the source) |
+| `--standalone` | `build`/`run`: one file that runs on a Linux x86_64 machine with no Python installed (below). Needs a static interpreter with built-in modules (`scripts/build_static_python.sh`) |
 | `--compile auto` | `run`: compile the program only if at least `--min-native-share` (default 0.5) of its functions compile natively; otherwise run it with the interpreter (`python file.py`). Code that mostly calls into CPython (Markdown, tabulate) gets no faster compiled and can get slower, so this never makes a program slower than CPython. The decision is cached like a build. Default `--compile always` |
 | `--min-native-share X` | `run --compile auto`: the share of functions (0 to 1) that must be native |
 | `--target T` | `build` for a Rust target triple. `wasm32-wasip1` makes a `.wasm` file for a WASI runtime (wasmtime, Node, a browser shim like the playground's); the program must pass `--mode native-only`, and generators aren't supported there. Needs `rustup target add T` |
@@ -133,6 +134,7 @@ python = ".venv/bin/python"   # --python (relative to this file)
 mode = "hybrid"               # --mode
 fast-float = false            # --fast-float
 release = true                # --release for build/run/emit
+standalone = false            # --standalone: one file, no Python needed to run it
 
 [run]
 compile = "auto"              # --compile: "always" (default) or "auto"
@@ -164,6 +166,29 @@ position-independent, as in `python3` itself). Python-Markdown then runs at 1.0x
 `python3` (0.63 s against 0.63-0.66 s, from 0.80 s). Stdlib modules whose development headers
 were missing when it was built (`ctypes`, `bz2`, `lzma`, `sqlite3`, ...) are absent from it;
 the script lists the Debian packages that provide them.
+
+**Standalone binaries.** `--mode native-only` binaries never needed Python. With
+`--standalone` (or `standalone = true` in `pyrock.toml`), a hybrid program becomes one file
+too: the Python code it runs in CPython (the standard library and every package or module it
+imports outside it, found with `modulefinder`, each package whole) is compiled to `.pyc`,
+zipped and appended to the executable, and its embedded interpreter starts isolated
+(`PYTHONHOME`/`PYTHONPATH` ignored, no site-packages) with `sys.path` holding only the
+binary itself, which `zipimport` reads in place. Nothing is extracted.
+
+```sh
+scripts/build_static_python.sh ~/src/Python-3.12.16 ~/.local/share/pyrock/cpython-3.12.16-static
+pyrock build app.py --release --standalone --python ~/.local/share/pyrock/cpython-3.12.16-static/bin/python3
+```
+
+The interpreter must be static with the stdlib's C modules built in, which the script does
+(`--standalone` says so otherwise). System libraries those modules use (OpenSSL, libffi,
+zlib, SQLite, ...) are linked from their static archives when installed, so the binary needs
+only the C library: Python-Markdown as one 26 MB file (4.5 MB of it Python code) depends on
+`libc`, `libm` and `libgcc_s` alone and runs at the speed of `python3` (0.65 s against 0.63 s).
+It needs a glibc at least as new as the build machine's. Packages with native extension
+modules (numpy, ...) can't be imported from inside the binary: `--standalone` lists them and
+stops. Modules imported only by name at run time (`importlib.import_module("x")` with no
+`import x` anywhere) are bundled only when they belong to a package the program imports.
 
 **What you get.** `.pyrock/<name>/` holds the generated `Cargo.toml` and `src/main.rs`
 (readable Rust, one function per specialization, each with a comment pointing at its

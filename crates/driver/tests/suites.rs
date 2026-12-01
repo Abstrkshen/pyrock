@@ -447,3 +447,45 @@ fn static_python() {
     assert!(native.status.success(), "{}", String::from_utf8_lossy(&native.stderr));
     assert_eq!(String::from_utf8_lossy(&native.stdout), String::from_utf8_lossy(&cpython.stdout));
 }
+
+/// `--standalone`: one file that runs with no Python on the machine. The binary is copied
+/// alone to an empty folder and run with an empty environment; its `sys.path` is only itself,
+/// it imports the stdlib (C modules built in) and a local module that runs in CPython, and its
+/// output is the interpreter's. With a shared interpreter `--standalone` is refused.
+/// Runs only when `PYROCK_TEST_STATIC_PYTHON` names a static interpreter with built-in modules.
+#[test]
+fn standalone() {
+    let refused = pyrock().arg("build").arg(root().join("tests/cli/fallback_imports/main.py")).arg("--standalone").arg("--python").arg(python()).output().unwrap();
+    let Ok(py) = std::env::var("PYROCK_TEST_STATIC_PYTHON") else {
+        eprintln!("skipped: set PYROCK_TEST_STATIC_PYTHON to a static CPython (scripts/build_static_python.sh)");
+        return;
+    };
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("--standalone needs"), "{}", String::from_utf8_lossy(&refused.stderr));
+    let dir = root().join("target/pyrock-tests/standalone");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // A class with a CPython base: this module runs in CPython, from the bundle.
+    std::fs::write(dir.join("shapes.py"), "class Box(dict):\n    def area(self):\n        return self[\"w\"] * self[\"h\"]\n").unwrap();
+    let main = dir.join("main.py");
+    std::fs::write(
+        &main,
+        "import decimal\nimport hashlib\nimport json\nimport sqlite3\nimport sys\n\nfrom shapes import Box\n\n\ndef total(n):\n    s = 0\n    for i in range(n):\n        s += i * i\n    return s\n\n\ndb = sqlite3.connect(\":memory:\")\nprint(total(1000), Box(w=3, h=4).area(), json.dumps({\"a\": [1, 2]}), hashlib.sha256(b\"x\").hexdigest()[:8], decimal.Decimal(\"1.1\") + decimal.Decimal(\"2.2\"), db.execute(\"select 6 * 7\").fetchone()[0])\nprint(len(sys.path), sys.path[0] == sys.executable)\n",
+    )
+    .unwrap();
+    let build = pyrock().arg("build").arg(&main).arg("--standalone").arg("--release").arg("--python").arg(&py).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let exe = PathBuf::from(String::from_utf8_lossy(&build.stdout).trim());
+    let alone = dir.join("elsewhere");
+    std::fs::create_dir_all(&alone).unwrap();
+    let copy = alone.join("app");
+    std::fs::copy(&exe, &copy).unwrap();
+    let run = Command::new(&copy).current_dir(&alone).env_clear().output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let expected = Command::new(&py).arg(&main).output().unwrap();
+    let got = String::from_utf8_lossy(&run.stdout).to_string();
+    let first = |s: &str| s.lines().next().unwrap_or("").to_string();
+    assert_eq!(first(&got), first(&String::from_utf8_lossy(&expected.stdout)));
+    assert_eq!(got.lines().nth(1), Some("1 True"), "sys.path is only the binary: {got}");
+    let ldd = String::from_utf8_lossy(&Command::new("ldd").arg(&copy).output().unwrap().stdout).to_string();
+    assert!(!ldd.contains("libpython") && !ldd.contains("libssl") && !ldd.contains("libsqlite"), "{ldd}");
+}

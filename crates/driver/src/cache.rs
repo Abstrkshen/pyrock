@@ -56,6 +56,7 @@ pub struct Settings<'a> {
     pub native_only: bool,
     pub fast_float: bool,
     pub python: &'a str,
+    pub standalone: bool,
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -94,11 +95,12 @@ fn settings_key(s: &Settings) -> String {
     let me = std::env::current_exe().map(|p| identity(&p)).unwrap_or_default();
     let py = resolve_program(s.python).and_then(|p| p.canonicalize().ok()).map(|p| format!("{}={}", p.display(), identity(&p))).unwrap_or_else(|| s.python.to_string());
     let text = format!(
-        "pyrock {} [{me}] release={} native_only={} fast_float={} python={} runtime={}",
+        "pyrock {} [{me}] release={} native_only={} fast_float={} standalone={} python={} runtime={}",
         env!("CARGO_PKG_VERSION"),
         s.release,
         s.native_only,
         s.fast_float,
+        s.standalone,
         py,
         std::env::var("PYROCK_RUNTIME").unwrap_or_default()
     );
@@ -263,7 +265,7 @@ mod tests {
     }
 
     fn settings() -> Settings<'static> {
-        Settings { release: false, native_only: false, fast_float: false, python: "python3" }
+        Settings { release: false, native_only: false, fast_float: false, python: "python3", standalone: false }
     }
 
     #[test]
@@ -284,6 +286,7 @@ mod tests {
         assert!(lookup(&out, &Settings { release: true, ..settings() }).is_none(), "other profile: no stamp");
         assert!(lookup(&out, &Settings { native_only: true, ..settings() }).is_none(), "other mode: miss");
         assert!(lookup(&out, &Settings { fast_float: true, ..settings() }).is_none(), "fast-float build is not an exact one");
+        assert!(lookup(&out, &Settings { standalone: true, ..settings() }).is_none(), "a standalone build is another binary");
 
         // same length, different content
         std::fs::write(&helper, "X = 2\n").unwrap();

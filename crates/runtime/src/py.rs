@@ -185,6 +185,69 @@ pub fn init(script: &str, paths: &[&str]) {
     }
 }
 
+/// Start the embedded interpreter of a standalone binary (`pyrock build --standalone`): isolated
+/// from any Python on the machine (no `PYTHONHOME`/`PYTHONPATH`, no user or system
+/// site-packages), with `sys.path` holding only the zip of Python code appended to this
+/// executable, which `zipimport` reads in place. The stdlib's C modules are compiled into the
+/// statically linked libpython, so nothing is read from outside the binary.
+pub fn init_standalone(script: &str) {
+    use pyo3::ffi;
+    use std::os::unix::ffi::OsStrExt;
+    let Some(exe) = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()) else {
+        eprintln!("pyrock: can't locate this executable, which holds its Python code");
+        std::process::exit(1);
+    };
+    let exe_c = std::ffi::CString::new(exe.as_os_str().as_bytes()).expect("executable path has no NUL byte");
+    // SAFETY: called once at program start, before any other thread exists and before the
+    // interpreter. `config` is initialised by PyConfig_InitIsolatedConfig before any field is
+    // set, released by PyConfig_Clear, and every PyStatus is checked (Py_ExitStatusException
+    // reports it and exits). The wide string from Py_DecodeLocale is copied by
+    // PyWideStringList_Append and then freed with the allocator it came from.
+    unsafe {
+        let mut config = std::mem::MaybeUninit::<ffi::PyConfig>::zeroed();
+        let c = config.as_mut_ptr();
+        ffi::PyConfig_InitIsolatedConfig(c);
+        let check = move |st: ffi::PyStatus| {
+            if ffi::PyStatus_Exception(st) != 0 {
+                ffi::PyConfig_Clear(c);
+                ffi::Py_ExitStatusException(st);
+            }
+        };
+        (*c).pathconfig_warnings = 0;
+        (*c).write_bytecode = 0;
+        // The environment is ignored here, so PYTHONUNBUFFERED (see `init`) can't do this.
+        (*c).buffered_stdio = 0;
+        (*c).install_signal_handlers = 0;
+        (*c).module_search_paths_set = 1;
+        let w = ffi::Py_DecodeLocale(exe_c.as_ptr(), std::ptr::null_mut());
+        if w.is_null() {
+            eprintln!("pyrock: can't decode the executable path {}", exe.display());
+            std::process::exit(1);
+        }
+        let st = ffi::PyWideStringList_Append(std::ptr::addr_of_mut!((*c).module_search_paths), w);
+        ffi::PyMem_RawFree(w.cast());
+        check(st);
+        check(ffi::PyConfig_SetBytesString(c, std::ptr::addr_of_mut!((*c).executable), exe_c.as_ptr()));
+        // The prefix is the executable itself (a file, so no `lib/.../site-packages` under it):
+        // otherwise `site` would derive the build interpreter's prefix, compiled into
+        // libpython, and add its site-packages when that exists on this machine.
+        check(ffi::PyConfig_SetBytesString(c, std::ptr::addr_of_mut!((*c).home), exe_c.as_ptr()));
+        check(ffi::Py_InitializeFromConfig(c));
+        ffi::PyConfig_Clear(c);
+        // As `Python::initialize` leaves it: initialised, with the GIL released.
+        ffi::PyEval_SaveThread();
+    }
+    let r = with(|py| {
+        let argv: Vec<String> = std::iter::once(script.to_string()).chain(std::env::args().skip(1)).collect();
+        py.import("sys")?.setattr("argv", argv)?;
+        Ok(())
+    });
+    if let Err(e) = r {
+        eprintln!("pyrock: failed to initialise embedded CPython: {e}");
+        std::process::exit(1);
+    }
+}
+
 /// Run the program attached to the interpreter (holding the GIL): every
 /// bridge operation then only bumps PyO3's attach counter, and dropped
 /// objects are released at once instead of being queued for later. Python

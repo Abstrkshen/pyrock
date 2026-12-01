@@ -10,6 +10,7 @@
 //! mode = "hybrid"                  # --mode: "hybrid" or "native-only"
 //! fast-float = false               # --fast-float
 //! release = true                   # --release for build/run/emit
+//! standalone = true                # --standalone: one file, no Python needed to run it
 //!
 //! [run]
 //! # What `pyrock run` does with a program that compiling wouldn't speed up:
@@ -32,6 +33,7 @@ pub struct Config {
     pub mode: Option<String>,
     pub fast_float: Option<bool>,
     pub release: Option<bool>,
+    pub standalone: Option<bool>,
     #[serde(default)]
     pub run: RunConfig,
 }
@@ -123,10 +125,10 @@ mod tests {
 
     #[test]
     fn reads_every_key() {
-        let c = parse("python = \"/usr/bin/python3\"\nmode = \"native-only\"\nfast-float = true\nrelease = true\n[run]\ncompile = \"auto\"\nmin-native-share = 0.25\n").unwrap();
+        let c = parse("python = \"/usr/bin/python3\"\nmode = \"native-only\"\nfast-float = true\nrelease = true\nstandalone = true\n[run]\ncompile = \"auto\"\nmin-native-share = 0.25\n").unwrap();
         assert_eq!(c.python.as_deref(), Some("/usr/bin/python3"));
         assert_eq!(c.mode.as_deref(), Some("native-only"));
-        assert_eq!((c.fast_float, c.release), (Some(true), Some(true)));
+        assert_eq!((c.fast_float, c.release, c.standalone), (Some(true), Some(true), Some(true)));
         assert_eq!(c.run.compile.as_deref(), Some("auto"));
         assert_eq!(c.run.min_native_share, Some(0.25));
     }
