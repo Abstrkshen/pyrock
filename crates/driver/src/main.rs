@@ -20,6 +20,7 @@ USAGE:
   pyrock build   <file.py> [--out DIR] [--release] [--mode ...] [--target T]
   pyrock run     <file.py> [--release] [--mode ...] [--no-wait] [-- ARGS...]
   pyrock bench   <file.py> [--runs N] [--min-speedup X] [--hardware]
+  pyrock lib     <entry.py> --export MOD[,MOD...] [--out DIR] [--fast-float]
 
 OPTIONS:
   --mode M          hybrid (default): code that can't be compiled runs in CPython;
@@ -28,6 +29,10 @@ OPTIONS:
   --fast-float      x ** 2 and x ** 3 on floats as multiplication instead of the C
                     library's pow: faster, but the last bit can differ from CPython
                     (on glibc for about 0.06% of squares). Overflow still raises.
+  --export M,...    lib: the modules (imported by the entry file) whose top-level
+                    functions the library exposes. The entry file only supplies the
+                    calls types are inferred from. Library output is native-only and
+                    has no PyO3 (see pyrock-lib.json in the output directory).
   --no-wait         run: if the program changed since its last build, start it in
                     CPython right away and build in the background (log:
                     .pyrock/<name>/build.log); the next run uses the new build.
@@ -62,6 +67,7 @@ struct Opts {
     target: Option<String>,
     no_wait: bool,
     fast_float: bool,
+    export: Vec<String>,
     passthrough: Vec<String>,
 }
 
@@ -76,7 +82,7 @@ fn parse_args() -> Result<Opts, String> {
         println!("pyrock {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
     }
-    if !matches!(cmd.as_str(), "check" | "explain" | "emit" | "build" | "run" | "bench") {
+    if !matches!(cmd.as_str(), "check" | "explain" | "emit" | "build" | "run" | "bench" | "lib") {
         return Err(format!("unknown command `{cmd}`\n\n{USAGE}"));
     }
     let mut o = Opts {
@@ -93,6 +99,7 @@ fn parse_args() -> Result<Opts, String> {
         target: None,
         no_wait: false,
         fast_float: false,
+        export: vec![],
         passthrough: vec![],
     };
     while let Some(a) = args.next() {
@@ -106,6 +113,7 @@ fn parse_args() -> Result<Opts, String> {
             "--hardware" => o.hardware = true,
             "--no-wait" => o.no_wait = true,
             "--fast-float" => o.fast_float = true,
+            "--export" => o.export.extend(args.next().ok_or("--export needs a value")?.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty())),
             "--target" => o.target = Some(args.next().ok_or("--target needs a value")?),
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -136,6 +144,13 @@ fn parse_args() -> Result<Opts, String> {
     }
     if o.file.is_empty() {
         return Err(format!("missing input file\n\n{USAGE}"));
+    }
+    if o.cmd == "lib" {
+        if o.export.is_empty() {
+            return Err("lib needs --export MOD[,MOD...]: the modules whose functions the library exposes".into());
+        }
+        // A library is linked into a host that owns CPython: it must not need one itself.
+        o.mode = Mode::NativeOnly;
     }
     // A relative interpreter path (`../.venv/bin/python`) must survive cargo running
     // PyO3's build script from another directory. `absolute`, not `canonicalize`:
@@ -345,7 +360,116 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
             }
             exec(&exe, &o.passthrough)
         }
+        "lib" => {
+            if has_errors(&diagnostics) {
+                print_diags(&files, &diagnostics);
+                eprintln!("pyrock: a library must compile fully native (no CPython); fix the errors above or leave those modules in Python");
+                return Ok(ExitCode::from(1));
+            }
+            let c = compiled.unwrap();
+            lib(o, &module, &c, &file_name)
+        }
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
+    }
+}
+
+/// `pyrock lib`: a Rust library crate (no PyO3) exposing the exported modules'
+/// top-level functions, and `pyrock-lib.json` describing them for a host that
+/// generates its own Python bindings (PRDK).
+fn lib(o: &Opts, module: &pyrock_ir::Module, c: &Compiled, file_name: &str) -> Result<ExitCode, String> {
+    let mut units = Vec::new();
+    for name in &o.export {
+        match module.units.iter().position(|u| &u.name == name) {
+            Some(0) => return Err(format!("`{name}` is the entry file; export the modules it imports")),
+            Some(u) => units.push(u),
+            None => {
+                let known: Vec<&str> = module.units.iter().skip(1).map(|u| u.name.as_str()).collect();
+                return Err(format!("--export {name}: not a module the entry file compiles natively (compiled modules: {})", if known.is_empty() { "none".into() } else { known.join(", ") }));
+            }
+        }
+    }
+    let out = o.out.clone().unwrap_or_else(|| {
+        let p = Path::new(&o.file);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+        p.parent().unwrap_or(Path::new(".")).join(".pyrock").join(format!("{stem}-lib"))
+    });
+    let opts = pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float };
+    let (emitted, exports, skipped) = pyrock_codegen_rust::emit_lib(&c.prog, &c.plan, file_name, &units, opts);
+    std::fs::create_dir_all(out.join("src")).map_err(|e| e.to_string())?;
+    let rt = runtime_path()?;
+    let name = crate_name(&format!("{}_lib", file_name.trim_end_matches(".py")), &out);
+    let build_deps = if emitted.build_rs.is_some() { "\n[build-dependencies]\ncc = \"1\"\n" } else { "" };
+    let cargo = format!(
+        "# Generated by pyrock lib. Do not edit.\n[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\npath = \"src/lib.rs\"\n\n[dependencies]\npyrock-runtime = {{ path = {:?} }}\n{build_deps}\n[workspace]\n",
+        rt.display().to_string()
+    );
+    write_if_changed(&out.join("Cargo.toml"), &cargo)?;
+    write_if_changed(&out.join("src/lib.rs"), &emitted.main_rs)?;
+    match &emitted.build_rs {
+        Some(b) => write_if_changed(&out.join("build.rs"), b)?,
+        None => {
+            let _ = std::fs::remove_file(out.join("build.rs"));
+        }
+    }
+    let effects = |id: usize| c.plan.entries.iter().find(|e| e.spec_id == id).map(|e| e.effects.clone()).unwrap_or_default();
+    let mut sources: Vec<String> = module.files().into_iter().map(|f| std::path::absolute(&f).map(|p| p.display().to_string()).unwrap_or(f)).collect();
+    for x in &module.externs {
+        sources.push(x.path.clone());
+        sources.extend(x.header.iter().cloned());
+    }
+    let desc = serde_json::json!({
+        "format": 1,
+        "pyrock_version": env!("CARGO_PKG_VERSION"),
+        "entry": o.file,
+        "crate": name,
+        "runtime": rt.display().to_string(),
+        "float_semantics": if o.fast_float { "fast" } else { "cpython" },
+        "int_semantics": "i64-checked",
+        "sources": sources,
+        "modules": o.export,
+        "functions": exports.iter().map(|e| serde_json::json!({
+            "module": e.module, "name": e.name, "symbol": e.symbol, "line": e.line,
+            "params": e.params.iter().map(|(n, t)| serde_json::json!({"name": n, "type": ty_json(*t)})).collect::<Vec<_>>(),
+            "returns": ty_json(e.ret),
+            "effects": effects(e.spec_id),
+        })).collect::<Vec<_>>(),
+        "not_exported": skipped.iter().map(|x| serde_json::json!({"module": x.module, "name": x.name, "reason": x.reason})).collect::<Vec<_>>(),
+    });
+    write_if_changed(&out.join("pyrock-lib.json"), &serde_json::to_string_pretty(&desc).unwrap())?;
+    // Build it once, so a pyrock code generation bug shows up here, not in the host.
+    let st = Command::new(cargo_bin())
+        .args(["build", "-q", "--manifest-path"])
+        .arg(out.join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", target_dir())
+        .status()
+        .map_err(|e| format!("failed to run cargo: {e}"))?;
+    if !st.success() {
+        return Err("cargo build of the generated library failed (this is a pyrock bug)".into());
+    }
+    for x in &skipped {
+        eprintln!("pyrock: not exported: {}.{}: {}", x.module, x.name, x.reason);
+    }
+    println!("{}: {} function(s) exported from {}", out.display(), exports.len(), o.export.join(", "));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A boundary type as structured JSON (`{"kind": "list", "item": {"kind": "float"}}`).
+fn ty_json(t: pyrock_ir::Ty) -> serde_json::Value {
+    use pyrock_ir::{Comp, Ty};
+    let kind = |k: &str| serde_json::json!({"kind": k});
+    match t {
+        Ty::Int => kind("int"),
+        Ty::Float => kind("float"),
+        Ty::Bool => kind("bool"),
+        Ty::Str => kind("str"),
+        Ty::None => kind("none"),
+        _ => match t.as_comp() {
+            Some(Comp::List(e)) => serde_json::json!({"kind": "list", "item": ty_json(e)}),
+            Some(Comp::TupleVar(e)) => serde_json::json!({"kind": "tuple", "item": ty_json(e)}),
+            Some(Comp::Tuple(items)) => serde_json::json!({"kind": "tuple", "items": items.iter().map(|x| ty_json(*x)).collect::<Vec<_>>()}),
+            Some(Comp::Dict(k, v)) => serde_json::json!({"kind": "dict", "key": ty_json(k), "value": ty_json(v)}),
+            _ => serde_json::json!({"kind": "unsupported", "py": t.py_name()}),
+        },
     }
 }
 

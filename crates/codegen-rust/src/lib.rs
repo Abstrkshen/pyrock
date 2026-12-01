@@ -44,6 +44,179 @@ pub fn emit(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[String]) -
 }
 
 pub fn emit_with(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[String], opts: EmitOptions) -> Emitted {
+    let (mut out, source_map) = emit_core(prog, plan, file_name, opts);
+    let m = prog.module;
+    writeln!(out, "\nfn main() {{").unwrap();
+    if plan.uses_python {
+        let paths: Vec<String> = py_paths.iter().map(|p| format!("{p:?}")).collect();
+        writeln!(out, "    rt::py::init({file_name:?}, &[{}]);", paths.join(", ")).unwrap();
+    }
+    let excs = exception_pairs(m);
+    if !excs.is_empty() {
+        writeln!(out, "    rt::exc::register(&[{}]);", excs.join(", ")).unwrap();
+    }
+    if plan.uses_python {
+        writeln!(out, "    rt::run_main({file_name:?}, || rt::py::attached(module_body))\n}}").unwrap();
+    } else {
+        writeln!(out, "    rt::run_main({file_name:?}, module_body)\n}}").unwrap();
+    }
+    Emitted { main_rs: out, build_rs: build_rs(m, plan), source_map }
+}
+
+/// A function a library build exposes (`pyrock lib`): one per specialization.
+#[derive(Clone, Debug)]
+pub struct Export {
+    /// Python module (unit name) and function name.
+    pub module: String,
+    pub name: String,
+    /// `pub fn` name in the generated crate.
+    pub symbol: String,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub spec_id: usize,
+    pub line: u32,
+}
+
+/// A top-level function of an exported module that the library does not expose, and why.
+#[derive(Clone, Debug)]
+pub struct NotExported {
+    pub module: String,
+    pub name: String,
+    pub reason: String,
+}
+
+/// A value that crosses the library boundary by copy: numbers, bool, str, None and
+/// lists, tuples and dicts of those. (Classes, closures and generators don't yet.)
+pub fn boundary_ty(t: Ty) -> bool {
+    match t {
+        Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::None => true,
+        _ => match t.as_comp() {
+            Some(Comp::List(e) | Comp::TupleVar(e)) => e != Ty::None && boundary_ty(e),
+            Some(Comp::Tuple(items)) => !items.is_empty() && items.iter().all(|x| *x != Ty::None && boundary_ty(*x)),
+            Some(Comp::Dict(k, v)) => matches!(k, Ty::Int | Ty::Str | Ty::Bool | Ty::Float) && v != Ty::None && boundary_ty(v),
+            _ => false,
+        },
+    }
+}
+
+/// Library output: the program without `main`, plus one `pub fn` per exportable
+/// specialization of the top-level functions in `export_units`. Each export runs its
+/// module's top-level code once (as an import would), then the specialization.
+/// Callers must not run two exports at once (the runtime's state is shared, as in
+/// a program); holding the GIL around every call satisfies that.
+pub fn emit_lib(prog: &Program, plan: &Plan, file_name: &str, export_units: &[usize], opts: EmitOptions) -> (Emitted, Vec<Export>, Vec<NotExported>) {
+    let m = prog.module;
+    let (mut out, source_map) = emit_core(prog, plan, file_name, opts);
+    let effects = |id: usize| plan.entries.iter().find(|e| e.spec_id == id).map(|e| e.effects.clone()).unwrap_or_default();
+    let unit_init = |u: usize| {
+        prog.specs.iter().find(|s| plan.is_reachable(s.id) && m.funcs[s.key.func].is_module && m.funcs[s.key.func].unit == u).map(|s| s.mangled.clone())
+    };
+    let mut exports = Vec::new();
+    let mut skipped = Vec::new();
+    for &u in export_units {
+        let module = m.units[u].name.clone();
+        for cd in m.classes.iter().filter(|c| c.unit == u) {
+            let name = cd.name.rsplit('.').next().unwrap_or(&cd.name).to_string();
+            skipped.push(NotExported { module: module.clone(), name, reason: "classes don't cross the library boundary yet (functions taking and returning plain values do)".into() });
+        }
+        for f in m.funcs.iter().filter(|f| f.unit == u && !f.is_module && f.class.is_none() && f.parent.is_none()) {
+            let name = f.name.rsplit('.').next().unwrap_or(&f.name).to_string();
+            let mut skip = |reason: String| skipped.push(NotExported { module: module.clone(), name: name.clone(), reason });
+            if f.is_async || f.is_generator {
+                skip("generators and async functions don't cross the library boundary yet".into());
+                continue;
+            }
+            if f.sig.vararg.is_some() || f.sig.kwarg.is_some() {
+                skip("*args / **kwargs parameters aren't exported".into());
+                continue;
+            }
+            let specs: Vec<&Spec> = prog.specs.iter().filter(|s| s.key.func == f.id && plan.is_reachable(s.id)).collect();
+            if specs.is_empty() {
+                skip("never called from the entry file, so no argument types are known (call it there)".into());
+                continue;
+            }
+            for sp in specs {
+                let ret = ret_ty(sp);
+                let types: Vec<Ty> = sp.key.args.clone();
+                if let Some(bad) = types.iter().chain([&ret]).find(|t| !boundary_ty(**t)) {
+                    skip(format!("{}: type `{}` can't cross the library boundary yet", sp.mangled, bad.py_name()));
+                    continue;
+                }
+                if effects(sp.id).contains(&"io") {
+                    skip(format!("{}: does I/O (print, input, files), which must stay in Python", sp.mangled));
+                    continue;
+                }
+                exports.push(Export {
+                    module: module.clone(),
+                    name: name.clone(),
+                    symbol: format!("export_{}", sp.mangled),
+                    params: f.params.iter().cloned().zip(types).collect(),
+                    ret,
+                    spec_id: sp.id,
+                    line: f.span.line,
+                });
+            }
+        }
+    }
+    writeln!(out, "\n// ---- library interface (pyrock lib) ----\n").unwrap();
+    writeln!(out, "pub use pyrock_runtime;\n").unwrap();
+    let excs = exception_pairs(m);
+    writeln!(out, "static __PYROCK_SETUP: std::sync::Once = std::sync::Once::new();\n").unwrap();
+    writeln!(out, "fn __pyrock_setup() {{\n    __PYROCK_SETUP.call_once(|| {{").unwrap();
+    if !excs.is_empty() {
+        writeln!(out, "        rt::exc::register(&[{}]);", excs.join(", ")).unwrap();
+    }
+    writeln!(out, "    }});\n}}").unwrap();
+    for e in &exports {
+        let sp = &prog.specs[e.spec_id];
+        let unit = m.funcs[sp.key.func].unit;
+        let params: Vec<String> = e.params.iter().enumerate().map(|(i, (_, t))| format!("a{i}: {}", t.rust())).collect();
+        let args: Vec<String> = (0..e.params.len()).map(|i| format!("a{i}")).collect();
+        let shown: Vec<String> = e.params.iter().map(|(n, t)| format!("{n}: {}", t.py_name())).collect();
+        writeln!(out, "\n/// `{}.{}({}) -> {}` ({}.py line {})", e.module, e.name, shown.join(", "), e.ret.py_name(), e.module, e.line).unwrap();
+        writeln!(out, "pub fn {}({}) -> PyResult<{}> {{", e.symbol, params.join(", "), e.ret.rust()).unwrap();
+        writeln!(out, "    __pyrock_setup();").unwrap();
+        if let Some(init) = unit_init(unit) {
+            writeln!(out, "    {init}()?;").unwrap();
+        }
+        writeln!(out, "    {}({})\n}}", sp.mangled, args.join(", ")).unwrap();
+    }
+    (Emitted { main_rs: out, build_rs: build_rs(m, plan), source_map }, exports, skipped)
+}
+
+/// The program's exception classes as `(name, base)` pairs, for `except` matching.
+fn exception_pairs(m: &Module) -> Vec<String> {
+    let mut excs = Vec::new();
+    for cd in &m.classes {
+        let short = cd.name.rsplit('.').next().unwrap_or("").to_string();
+        match &cd.base {
+            Some(ClassBase::Exception(b)) => excs.push(format!("({short:?}, {b:?})")),
+            Some(ClassBase::Native(b)) if m.exception_base(cd.id).is_some() => {
+                let bs = m.class(*b).name.rsplit('.').next().unwrap_or("").to_string();
+                excs.push(format!("({short:?}, {bs:?})"));
+            }
+            _ => {}
+        }
+    }
+    excs
+}
+
+/// `build.rs` compiling imported C modules, if any.
+fn build_rs(m: &Module, plan: &Plan) -> Option<String> {
+    let c_mods: Vec<&ExternModule> = m.externs.iter().enumerate().filter(|(i, x)| x.lang == Lang::C && plan.externs_used.contains(i)).map(|(_, x)| x).collect();
+    (!c_mods.is_empty()).then(|| {
+        let mut b = String::from("// Generated by pyrock: compiles imported C modules.\nfn main() {\n");
+        for x in c_mods {
+            ext::build_lines(x, &mut b);
+        }
+        b.push_str("    #[cfg(unix)]\n    println!(\"cargo:rustc-link-lib=m\");\n}\n");
+        b
+    })
+}
+
+/// Everything but the entry point: declarations, every reachable specialization
+/// (and the entry module's body as `module_body`), records.
+fn emit_core(prog: &Program, plan: &Plan, file_name: &str, opts: EmitOptions) -> (String, Vec<(String, Span)>) {
     let m = prog.module;
     let mut out = String::new();
     let mut source_map = Vec::new();
@@ -98,44 +271,7 @@ pub fn emit_with(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[Strin
         writeln!(out, "\n{it}").unwrap();
     }
     record::emit_records(prog, plan.uses_python, &mut out);
-
-    writeln!(out, "\nfn main() {{").unwrap();
-    if plan.uses_python {
-        let paths: Vec<String> = py_paths.iter().map(|p| format!("{p:?}")).collect();
-        writeln!(out, "    rt::py::init({file_name:?}, &[{}]);", paths.join(", ")).unwrap();
-    }
-    // The program's exception classes, for `except` matching.
-    let mut excs = Vec::new();
-    for cd in &m.classes {
-        let short = cd.name.rsplit('.').next().unwrap_or("").to_string();
-        match &cd.base {
-            Some(ClassBase::Exception(b)) => excs.push(format!("({short:?}, {b:?})")),
-            Some(ClassBase::Native(b)) if m.exception_base(cd.id).is_some() => {
-                let bs = m.class(*b).name.rsplit('.').next().unwrap_or("").to_string();
-                excs.push(format!("({short:?}, {bs:?})"));
-            }
-            _ => {}
-        }
-    }
-    if !excs.is_empty() {
-        writeln!(out, "    rt::exc::register(&[{}]);", excs.join(", ")).unwrap();
-    }
-    if plan.uses_python {
-        writeln!(out, "    rt::run_main({file_name:?}, || rt::py::attached(module_body))\n}}").unwrap();
-    } else {
-        writeln!(out, "    rt::run_main({file_name:?}, module_body)\n}}").unwrap();
-    }
-
-    let c_mods: Vec<&ExternModule> = m.externs.iter().enumerate().filter(|(i, x)| x.lang == Lang::C && plan.externs_used.contains(i)).map(|(_, x)| x).collect();
-    let build_rs = (!c_mods.is_empty()).then(|| {
-        let mut b = String::from("// Generated by pyrock: compiles imported C modules.\nfn main() {\n");
-        for x in c_mods {
-            ext::build_lines(x, &mut b);
-        }
-        b.push_str("    #[cfg(unix)]\n    println!(\"cargo:rustc-link-lib=m\");\n}\n");
-        b
-    });
-    Emitted { main_rs: out, build_rs, source_map }
+    (out, source_map)
 }
 
 /// Rust spelling of a Python local. Rust keywords become raw identifiers

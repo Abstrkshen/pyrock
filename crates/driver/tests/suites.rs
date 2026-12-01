@@ -186,6 +186,69 @@ fn interop() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// `pyrock lib`: a library crate with no PyO3 whose exports, called from another
+/// Rust program, return what CPython computes; the descriptor says what was left out.
+#[test]
+fn lib_output() {
+    let dir = root().join("target/pyrock-tests/lib");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("geo.py"),
+        "import math\n\nORIGIN = (0.0, 0.0)\n\n\nclass Shape:\n    def __init__(self, n):\n        self.n = n\n\n\ndef path_length(points):\n    total = 0.0\n    for i in range(1, len(points)):\n        total += math.dist(points[i - 1], points[i])\n    return total\n\n\ndef scaled(xs, k):\n    return [x * k for x in xs]\n\n\ndef label(n):\n    return f\"{n} points from {ORIGIN}\"\n\n\ndef counts(words):\n    out = {}\n    for w in words:\n        out[w] = out.get(w, 0) + 1\n    return out\n\n\ndef shout(s):\n    print(s.upper())\n\n\ndef unused(x):\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.py"),
+        "import geo\n\npts = [(0.0, 0.0), (3.0, 4.0), (6.0, 8.0)]\nprint(repr(geo.path_length(pts)), repr(geo.scaled([1.5, -2.0], 3.0)), repr(geo.label(len(pts))), repr(geo.counts(['a', 'b', 'a'])))\ngeo.shout('hi')\nprint(geo.Shape(2).n)\n",
+    )
+    .unwrap();
+    let out_dir = dir.join("geo-lib");
+    let lib = pyrock().arg("lib").arg(dir.join("main.py")).arg("--export").arg("geo").arg("--out").arg(&out_dir).output().unwrap();
+    assert!(lib.status.success(), "{}", String::from_utf8_lossy(&lib.stderr));
+    let desc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out_dir.join("pyrock-lib.json")).unwrap()).unwrap();
+    let names: Vec<&str> = desc["functions"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["path_length", "scaled", "label", "counts"]);
+    let skipped: Vec<String> = desc["not_exported"].as_array().unwrap().iter().map(|x| format!("{}: {}", x["name"].as_str().unwrap(), x["reason"].as_str().unwrap())).collect();
+    for want in ["Shape: classes", "shout: ", "unused: never called"] {
+        assert!(skipped.iter().any(|s| s.starts_with(want)), "missing `{want}` in {skipped:?}");
+    }
+    assert!(skipped.iter().any(|s| s.starts_with("shout") && s.contains("I/O")), "{skipped:?}");
+    assert_eq!(desc["functions"][1]["params"][0]["type"], serde_json::json!({"kind": "list", "item": {"kind": "float"}}));
+
+    // A separate Rust program links the library and calls the exports.
+    let symbol = |n: &str| desc["functions"].as_array().unwrap().iter().find(|f| f["name"] == n).unwrap()["symbol"].as_str().unwrap().to_string();
+    let crate_name = desc["crate"].as_str().unwrap();
+    let harness = dir.join("harness");
+    std::fs::create_dir_all(harness.join("src")).unwrap();
+    std::fs::write(
+        harness.join("Cargo.toml"),
+        format!("[package]\nname = \"harness\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\ngeo = {{ package = {crate_name:?}, path = {:?} }}\n\n[workspace]\n", out_dir.display().to_string()),
+    )
+    .unwrap();
+    std::fs::write(
+        harness.join("src/main.rs"),
+        format!(
+            "use geo::pyrock_runtime as rt;\nuse rt::conv::PyFmt;\n\nfn main() {{\n    let pts = rt::List::from_vec(vec![(0.0, 0.0), (3.0, 4.0), (6.0, 8.0)]);\n    let xs = rt::List::from_vec(vec![1.5, -2.0]);\n    let words = rt::List::from_vec(vec![rt::Str::from(\"a\"), rt::Str::from(\"b\"), rt::Str::from(\"a\")]);\n    println!(\"{{}} {{}} {{}} {{}}\", geo::{}(pts).unwrap().py_repr(), geo::{}(xs, 3.0).unwrap().py_repr(), geo::{}(3).unwrap().py_repr(), geo::{}(words).unwrap().py_repr());\n}}\n",
+            symbol("path_length"),
+            symbol("scaled"),
+            symbol("label"),
+            symbol("counts")
+        ),
+    )
+    .unwrap();
+    let target = root().join("target/pyrock-tests/target");
+    let run = Command::new(env!("CARGO")).args(["run", "-q", "--manifest-path"]).arg(harness.join("Cargo.toml")).env("CARGO_TARGET_DIR", &target).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let cpython = Command::new(python()).arg(dir.join("main.py")).output().unwrap();
+    let first_line = String::from_utf8_lossy(&cpython.stdout).lines().next().unwrap().to_string();
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), first_line);
+
+    let tree = Command::new(env!("CARGO")).args(["tree", "-q", "--manifest-path"]).arg(harness.join("Cargo.toml")).output().unwrap();
+    assert!(tree.status.success(), "{}", String::from_utf8_lossy(&tree.stderr));
+    assert!(!String::from_utf8_lossy(&tree.stdout).contains("pyo3"), "the library must not depend on PyO3:\n{}", String::from_utf8_lossy(&tree.stdout));
+}
+
 /// `--fast-float`: `x ** 2` / `x ** 3` become multiplications. For a value where
 /// glibc's pow and an exact multiply round differently, the default build prints
 /// CPython's result and the fast build prints the multiply's; overflow raises in both.

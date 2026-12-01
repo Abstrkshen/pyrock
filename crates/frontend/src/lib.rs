@@ -1812,7 +1812,7 @@ impl<'l> Lowerer<'l> {
                 StmtKind::Return(if st["value"].is_null() { None } else { Some(annotated(ann, self.lower_expr(&st["value"])?)) })
             }
             "If" => StmtKind::If {
-                test: self.lower_expr(&st["test"])?,
+                test: truth_test(self.lower_expr(&st["test"])?),
                 body: self.lower_block(arr(st, "body")),
                 orelse: self.lower_block(arr(st, "orelse")),
             },
@@ -1821,7 +1821,7 @@ impl<'l> Lowerer<'l> {
                     self.unsupported(sp, "`while ... else`", "move the else-body after the loop with an explicit flag");
                     return None;
                 }
-                let test = self.lower_expr(&st["test"])?;
+                let test = truth_test(self.lower_expr(&st["test"])?);
                 StmtKind::While { test, body: self.lower_block(arr(st, "body")) }
             }
             "For" => return self.lower_for(st),
@@ -1936,7 +1936,7 @@ impl<'l> Lowerer<'l> {
                 }
             }
             "Assert" => {
-                let test = self.lower_expr(&st["test"])?;
+                let test = truth_test(self.lower_expr(&st["test"])?);
                 let args = if st["msg"].is_null() { vec![] } else { vec![self.lower_expr(&st["msg"])?] };
                 let raise = Stmt { kind: StmtKind::Raise(Some(Expr { kind: ExprKind::NewExc { kind: "AssertionError".into(), args }, span: sp })), span: sp };
                 let not = Expr { kind: ExprKind::Unary { op: UnaryOp::Not, operand: Box::new(test) }, span: sp };
@@ -2252,7 +2252,9 @@ impl<'l> Lowerer<'l> {
                         return Some(Expr { kind: ExprKind::Int(v), span: sp });
                     }
                 }
-                ExprKind::Unary { op, operand: Box::new(self.lower_expr(&e["operand"])?) }
+                let operand = self.lower_expr(&e["operand"])?;
+                let operand = if op == UnaryOp::Not { truth_test(operand) } else { operand };
+                ExprKind::Unary { op, operand: Box::new(operand) }
             }
             "Compare" => {
                 let first = self.lower_expr(&e["left"])?;
@@ -2297,7 +2299,7 @@ impl<'l> Lowerer<'l> {
                 }
             }
             "IfExp" => ExprKind::IfExp {
-                test: Box::new(self.lower_expr(&e["test"])?),
+                test: Box::new(truth_test(self.lower_expr(&e["test"])?)),
                 body: Box::new(self.lower_expr(&e["body"])?),
                 orelse: Box::new(self.lower_expr(&e["orelse"])?),
             },
@@ -3698,4 +3700,26 @@ fn contains_await(v: &Value) -> bool {
         Value::Array(xs) => xs.iter().any(contains_await),
         _ => false,
     }
+}
+
+/// An `and`/`or` whose value is only tested for truth (`if`, `while`, `assert`,
+/// `not`, a conditional expression's test): each operand that isn't already a
+/// bool becomes `bool(operand)`. Same evaluation order, short-circuiting and
+/// truth tests as CPython, but the expression has one type (bool) instead of
+/// "the deciding operand", which native code would otherwise have to box.
+fn truth_test(e: Expr) -> Expr {
+    let ExprKind::BoolOp { op, values } = e.kind else { return e };
+    let values = values
+        .into_iter()
+        .map(|v| match &v.kind {
+            ExprKind::BoolOp { .. } => truth_test(v),
+            ExprKind::Compare { .. } | ExprKind::Bool(_) | ExprKind::Unary { op: UnaryOp::Not, .. } => v,
+            ExprKind::Call { callee: Callee::Builtin(Builtin::Bool), .. } => v,
+            _ => {
+                let span = v.span;
+                Expr { kind: ExprKind::Call { callee: Callee::Builtin(Builtin::Bool), args: vec![v], order: vec![] }, span }
+            }
+        })
+        .collect();
+    Expr { kind: ExprKind::BoolOp { op, values }, span: e.span }
 }

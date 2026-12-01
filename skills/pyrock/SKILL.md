@@ -26,6 +26,7 @@ pyrock build main.py [--release] [--out DIR]   # prints the executable path
 pyrock check main.py [--mode native-only]      # diagnostics only, no build (fast)
 pyrock explain main.py [--format json]         # imports, inferred generics, specializations, boundaries
 pyrock emit main.py --out DIR                  # write the Cargo project, don't build
+pyrock lib main.py --export geo[,sim] [--out DIR]   # Rust library (no PyO3) + pyrock-lib.json
 pyrock bench main.py --runs 5 [--min-speedup X]  # wall-time vs CPython; fails if either run fails or outputs differ
 ```
 

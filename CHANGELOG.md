@@ -22,6 +22,15 @@ The release workflow puts a version's section at the top of its GitHub release n
   up the items as the loop produces them, without building a list first.
 - Unpacking a list or a `tuple[float, ...]` (`x, z = points[k]`) reads the items in place.
   Before, each unpack copied the sequence into a new heap allocation.
+- `pyrock lib <entry.py> --export MOD,...` writes a Rust library crate exposing those
+  modules' top-level functions, plus `pyrock-lib.json` describing every export (types as
+  JSON, effects, sources) and what wasn't exported and why. The crate has no PyO3, so a host
+  with its own PyO3 version can wrap it. Values cross by copy (numbers, bool, str, None and
+  lists, tuples and dicts of those). Library output is always native-only.
+- `and`/`or` whose value is only tested for truth (`if`, `while`, `assert`, `not`, a
+  conditional expression's test) compiles natively when its operands have different types,
+  for example `if brake_force and abs(v) < 0.4:`. Before, native-only mode rejected it
+  (P302) and hybrid mode boxed it as a Python object.
 - `--fast-float` (build, run, bench): `x ** 2` and `x ** 3` on floats compile to
   multiplications instead of the C library's `pow`. On glibc the two disagree in the last
   bit for about 0.06% of squares, so this is opt-in; overflow still raises

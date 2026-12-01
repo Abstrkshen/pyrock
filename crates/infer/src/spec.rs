@@ -295,6 +295,7 @@ pub fn static_truth(module: &Module, locals: &BTreeMap<String, Slot>, e: &Expr) 
                 Some(if rest[0].0 == CmpOp::Is { is } else { !is })
             }
             ExprKind::Unary { op: UnaryOp::Not, operand } => static_truth(module, locals, operand).map(|v| !v),
+            ExprKind::Call { callee: Callee::Builtin(Builtin::Bool), args, .. } if args.len() == 1 => static_truth(module, locals, &args[0]),
             // `isinstance(x, C)` on a local whose type decides it: a native
             // instance (by the class hierarchy), a union whose members all
             // agree, or a builtin value (never a native class).
@@ -821,6 +822,7 @@ fn class_facts(e: &Expr) -> (Vec<ClassFact>, Vec<ClassFact>) {
             let (t, f) = class_facts(operand);
             (f, t)
         }
+        ExprKind::Call { callee: Callee::Builtin(Builtin::Bool), args, .. } if args.len() == 1 => class_facts(&args[0]),
         ExprKind::BoolOp { op: BoolOpKind::And, values } => (values.iter().flat_map(|v| class_facts(v).0).collect(), vec![]),
         ExprKind::BoolOp { op: BoolOpKind::Or, values } => (vec![], values.iter().flat_map(|v| class_facts(v).1).collect()),
         _ => (vec![], vec![]),
@@ -895,6 +897,8 @@ fn block_exits(stmts: &[Stmt]) -> bool {
 /// The locals a test proves not `None` when it is true, and when it is false.
 fn test_facts(e: &Expr) -> (Vec<String>, Vec<String>) {
     match &e.kind {
+        // `bool(x)` in a test (lowered from `x and ...`) proves what `x` does.
+        ExprKind::Call { callee: Callee::Builtin(Builtin::Bool), args, .. } if args.len() == 1 => test_facts(&args[0]),
         ExprKind::Compare { first, rest } if rest.len() == 1 && matches!(rest[0].0, CmpOp::Is | CmpOp::IsNot) => {
             let var = match (&first.kind, &rest[0].1.kind) {
                 (ExprKind::Local(n), ExprKind::NoneLit) | (ExprKind::NoneLit, ExprKind::Local(n)) => n.clone(),

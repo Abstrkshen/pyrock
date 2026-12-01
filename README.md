@@ -83,6 +83,7 @@ pyrock build   main.py [--release] [--out DIR]       # prints the executable's p
 pyrock build   main.py --mode native-only --target wasm32-wasip1   # WebAssembly (WASI)
 pyrock emit    main.py [--out DIR]                   # write the Cargo project, don't build
 pyrock bench   main.py [--runs N] [--min-speedup X]  # time against CPython
+pyrock lib     main.py --export geo,sim [--out DIR]  # a Rust library of geo's and sim's functions
 ```
 
 `main.py` is the program's entry file; the `.py`, `.rs` and `.c` files it imports from its
@@ -145,6 +146,23 @@ in native-only mode), `P3xx` types (`P301` is an operation CPython would reject 
 `~/.cache/pyrock/target`); `PYROCK_RUNTIME` points at a runtime crate to use instead of the
 embedded one. At run time, `PYROCK_SYS_PATH` replaces a hybrid executable's compiled-in
 `sys.path`.
+
+
+### Library output (`pyrock lib`)
+
+`pyrock lib main.py --export geo` writes a Rust library crate (`.pyrock/main-lib/`) with one
+`pub fn` per specialization of `geo.py`'s top-level functions, for a host program that makes
+its own Python bindings (PRDK does). `main.py` is only where the argument types come from:
+its calls to `geo` are what gets compiled. The crate depends on pyrock's runtime **without
+PyO3**, so it links into a program using any PyO3 version, and the build fails if the
+modules can't compile fully native.
+
+`pyrock-lib.json` next to it lists each export (module, name, symbol, parameter and return
+types as JSON, effects), the source files, the pyrock version and the float semantics, and
+what was **not** exported with the reason: classes, generators, `*args`, functions that do
+I/O, functions the entry file never calls, and types that can't cross yet. Values cross by
+copy: numbers, `bool`, `str`, `None`, and lists, tuples and dicts of those. Exports must not
+run on two threads at once, so hold one lock (CPython's GIL, for example) around every call.
 
 ## Imports: Python, Rust and C
 
