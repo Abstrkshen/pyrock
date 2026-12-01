@@ -25,6 +25,9 @@ OPTIONS:
   --mode M          hybrid (default): code that can't be compiled runs in CPython;
                     native-only: report it as an error instead
   --release         build with optimizations (bench always does)
+  --fast-float      x ** 2 and x ** 3 on floats as multiplication instead of the C
+                    library's pow: faster, but the last bit can differ from CPython
+                    (on glibc for about 0.06% of squares). Overflow still raises.
   --no-wait         run: if the program changed since its last build, start it in
                     CPython right away and build in the background (log:
                     .pyrock/<name>/build.log); the next run uses the new build.
@@ -58,6 +61,7 @@ struct Opts {
     hardware: bool,
     target: Option<String>,
     no_wait: bool,
+    fast_float: bool,
     passthrough: Vec<String>,
 }
 
@@ -88,6 +92,7 @@ fn parse_args() -> Result<Opts, String> {
         hardware: false,
         target: None,
         no_wait: false,
+        fast_float: false,
         passthrough: vec![],
     };
     while let Some(a) = args.next() {
@@ -100,6 +105,7 @@ fn parse_args() -> Result<Opts, String> {
             "--min-speedup" => o.min_speedup = Some(args.next().ok_or("--min-speedup needs a value")?.parse().map_err(|_| "--min-speedup needs a number")?),
             "--hardware" => o.hardware = true,
             "--no-wait" => o.no_wait = true,
+            "--fast-float" => o.fast_float = true,
             "--target" => o.target = Some(args.next().ok_or("--target needs a value")?),
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -165,7 +171,7 @@ fn main() -> ExitCode {
 }
 
 fn cache_settings(o: &Opts) -> cache::Settings<'_> {
-    cache::Settings { release: o.release, native_only: o.mode == Mode::NativeOnly, python: &o.python }
+    cache::Settings { release: o.release, native_only: o.mode == Mode::NativeOnly, fast_float: o.fast_float, python: &o.python }
 }
 
 /// Replace this process with `program`, so signals (`kill %1`, a service
@@ -198,6 +204,9 @@ fn run_while_building(o: &Opts, out_dir: &Path) -> Result<ExitCode, String> {
         }
         if o.mode == Mode::NativeOnly {
             cmd.args(["--mode", "native-only"]);
+        }
+        if o.fast_float {
+            cmd.arg("--fast-float");
         }
         let log_file = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
         let err_file = log_file.try_clone().map_err(|e| e.to_string())?;
@@ -437,7 +446,7 @@ fn python_framework_prefix(python: &str) -> Option<String> {
 
 fn write_project(o: &Opts, py: &str, module: &pyrock_ir::Module, c: &Compiled, out: &Path, file_name: &str) -> Result<(), String> {
     let py_paths = if c.plan.uses_python { python_paths(&o.python, &module.root_dir) } else { vec![] };
-    let emitted = pyrock_codegen_rust::emit(&c.prog, &c.plan, file_name, &py_paths);
+    let emitted = pyrock_codegen_rust::emit_with(&c.prog, &c.plan, file_name, &py_paths, pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float });
     std::fs::create_dir_all(out.join("src")).map_err(|e| e.to_string())?;
     let rt = runtime_path()?;
     let features = if c.plan.uses_python { ", features = [\"python\"]" } else { "" };
@@ -602,6 +611,7 @@ fn report_json(o: &Opts, py: &str, module: &pyrock_ir::Module, schemes: &generic
         "mode": o.mode,
         "parser": {"protocol": pyrock_frontend::PROTOCOL, "cpython": py},
         "int_semantics": "i64-checked",
+        "float_semantics": if o.fast_float { "fast (x**2, x**3 as multiplication)" } else { "cpython (C library pow)" },
         "imports": module.imports,
         "externs": externs,
         "generic_signatures": generics,
@@ -624,6 +634,7 @@ fn bench(o: &Opts, file_name: &str) -> Result<ExitCode, String> {
     let st = Command::new(&exe_path)
         .args(["build", &o.file, "--release", "--python", &o.python, "--out"])
         .arg(&out_dir)
+        .args(if o.fast_float { &["--fast-float"][..] } else { &[] })
         .stdout(std::process::Stdio::piped())
         .output()
         .map_err(|e| e.to_string())?;

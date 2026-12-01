@@ -22,6 +22,11 @@ The release workflow puts a version's section at the top of its GitHub release n
   up the items as the loop produces them, without building a list first.
 - Unpacking a list or a `tuple[float, ...]` (`x, z = points[k]`) reads the items in place.
   Before, each unpack copied the sequence into a new heap allocation.
+- `--fast-float` (build, run, bench): `x ** 2` and `x ** 3` on floats compile to
+  multiplications instead of the C library's `pow`. On glibc the two disagree in the last
+  bit for about 0.06% of squares, so this is opt-in; overflow still raises
+  `OverflowError`. The game simulation goes from 4.55x to 8.39x CPython (its printed output
+  is unchanged). The compile cache keeps fast and exact builds apart.
 - Speed on the unmodified game simulation (8 AI cars, 120 s at 60 Hz): 4.55x CPython, up
   from 0.12x (with `math.dist` bridged) and 3.95x (with `math.dist` hand-replaced).
 - `pyrock build --target wasm32-wasip1` compiles a native-only program to WebAssembly, for

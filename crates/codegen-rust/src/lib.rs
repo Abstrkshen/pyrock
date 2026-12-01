@@ -31,7 +31,19 @@ pub struct Emitted {
 }
 
 /// `py_paths`: directories prepended to the embedded interpreter's `sys.path`.
+/// Code generation choices that change results (recorded in the build report).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmitOptions {
+    /// `x ** 2` and `x ** 3` on floats as multiplication: faster, but not always the
+    /// same last bit as CPython (which calls the C library's `pow`).
+    pub fast_float: bool,
+}
+
 pub fn emit(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[String]) -> Emitted {
+    emit_with(prog, plan, file_name, py_paths, EmitOptions::default())
+}
+
+pub fn emit_with(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[String], opts: EmitOptions) -> Emitted {
     let m = prog.module;
     let mut out = String::new();
     let mut source_map = Vec::new();
@@ -76,12 +88,12 @@ pub fn emit(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[String]) -
         out.push('\n');
         let f = &m.funcs[s.key.func];
         source_map.push((s.mangled.clone(), f.span));
-        items.extend(FnEmitter::new(prog, plan, s).emit(&mut out));
+        items.extend(FnEmitter::new(prog, plan, s, opts).emit(&mut out));
     }
     let main = prog.main_spec();
     out.push('\n');
     source_map.push((main.mangled.clone(), Span::default()));
-    items.extend(FnEmitter::new(prog, plan, main).emit(&mut out));
+    items.extend(FnEmitter::new(prog, plan, main, opts).emit(&mut out));
     for it in items {
         writeln!(out, "\n{it}").unwrap();
     }
@@ -161,6 +173,7 @@ struct FnEmitter<'a, 'p> {
     tmp: usize,
     /// Number of enclosing `try`/`with` closures.
     try_depth: usize,
+    opts: EmitOptions,
     /// For each enclosing loop, the `try_depth` at which it was opened.
     loops: Vec<usize>,
     /// Rust names of the exceptions being handled (innermost last), for bare `raise`.
@@ -370,6 +383,16 @@ fn to_str(code: &str, t: Ty) -> String {
     }
 }
 
+/// 2 or 3 when `code` is that integer or float literal (`2_i64`, `3.0_f64`).
+fn small_exponent(code: &str) -> Option<u32> {
+    let lit = code.strip_suffix("_i64").or_else(|| code.strip_suffix("_f64"))?;
+    match lit.parse::<f64>().ok()? {
+        x if x == 2.0 => Some(2),
+        x if x == 3.0 => Some(3),
+        _ => None,
+    }
+}
+
 /// Python operator-module name for a binary operator.
 fn py_op(op: BinOp) -> &'static str {
     match op {
@@ -400,9 +423,9 @@ fn py_iop(op: BinOp) -> String {
 }
 
 impl<'a, 'p> FnEmitter<'a, 'p> {
-    fn new(prog: &'a Program<'p>, plan: &'a Plan, spec: &'a Spec) -> Self {
+    fn new(prog: &'a Program<'p>, plan: &'a Plan, spec: &'a Spec, opts: EmitOptions) -> Self {
         let func = &prog.module.funcs[spec.key.func];
-        FnEmitter { prog, plan, spec, func, tmp: 0, try_depth: 0, loops: vec![], handling: vec![], cfn_items: vec![] }
+        FnEmitter { prog, plan, spec, func, tmp: 0, try_depth: 0, opts, loops: vec![], handling: vec![], cfn_items: vec![] }
     }
 
     fn fresh(&mut self) -> String {
@@ -1639,6 +1662,11 @@ impl<'a, 'p> FnEmitter<'a, 'p> {
                     return format!("rt::int::truediv({}, {})?", as_int(l, lt), as_int(r, rt));
                 }
                 let (a, b) = (as_float(l, lt), as_float(r, rt));
+                if op == Pow && self.opts.fast_float {
+                    if let Some(n) = small_exponent(r) {
+                        return format!("rt::float::pow_small({a}, {n})?");
+                    }
+                }
                 match op {
                     Add | Sub | Mul => format!("({a} {} {b})", op.symbol()),
                     _ => format!("rt::float::{}({a}, {b})?", op.rt_fn()),

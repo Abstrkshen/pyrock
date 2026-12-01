@@ -186,6 +186,44 @@ fn interop() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// `--fast-float`: `x ** 2` / `x ** 3` become multiplications. For a value where
+/// glibc's pow and an exact multiply round differently, the default build prints
+/// CPython's result and the fast build prints the multiply's; overflow raises in both.
+#[test]
+fn fast_float() {
+    let dir = root().join("target/pyrock-tests/fast-float");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.py");
+    std::fs::write(
+        &main,
+        "def sq(x):\n    return x ** 2\n\n\ndef cube(x):\n    return x ** 3\n\n\nprint(repr(sq(1.5648894858601659)), repr(sq(-0.0)), repr(cube(-2.0)), repr(sq(float('nan'))))\ntry:\n    print(sq(1e200))\nexcept OverflowError as e:\n    print('OverflowError:', e)\n",
+    )
+    .unwrap();
+    let build = |fast: bool| {
+        let out_dir = dir.join(if fast { "fast" } else { "exact" });
+        let mut c = pyrock();
+        c.arg("build").arg(&main).arg("--out").arg(&out_dir);
+        if fast {
+            c.arg("--fast-float");
+        }
+        let b = c.output().unwrap();
+        assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+        let exe = String::from_utf8_lossy(&b.stdout).trim().to_string();
+        let report = std::fs::read_to_string(out_dir.join("pyrock-report.json")).unwrap();
+        (String::from_utf8_lossy(&Command::new(exe).output().unwrap().stdout).to_string(), report)
+    };
+    let cpython = String::from_utf8_lossy(&Command::new(python()).arg(&main).output().unwrap().stdout).to_string();
+    let (exact, exact_report) = build(false);
+    let (fast, fast_report) = build(true);
+    assert_eq!(exact, cpython, "the default build matches CPython bit for bit");
+    assert!(cpython.starts_with("2.4488791029556944 "), "CPython (glibc pow) result changed: {cpython}");
+    assert!(fast.starts_with("2.448879102955694 0.0 -8.0 nan\n"), "fast build multiplies: {fast}");
+    assert!(fast.ends_with("OverflowError: (34, 'Numerical result out of range')\n"), "{fast}");
+    assert!(exact_report.contains("\"float_semantics\": \"cpython"));
+    assert!(fast_report.contains("\"float_semantics\": \"fast"));
+}
+
 /// `pyrock run` compile cache: an unchanged program starts its last build without
 /// Cargo (proved by `CARGO=false`); an edit or a new module next to it rebuilds;
 /// `--no-wait` runs CPython at once and leaves a build for the next run.

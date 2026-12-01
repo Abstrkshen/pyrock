@@ -112,6 +112,7 @@ Options:
 | `--mode hybrid` (default) | Code that can't be compiled natively (Python packages, values without a single type) runs in an embedded CPython at a reported boundary |
 | `--mode native-only` | Every boundary is an error instead. The executable doesn't link libpython and needs no Python to run |
 | `--release` | Optimized build (Cargo's release profile) |
+| `--fast-float` | `x ** 2` and `x ** 3` on floats become multiplications instead of calls to the C library's `pow`. Faster (8.4x CPython instead of 4.6x on a game simulation), but the last bit can differ from CPython: on glibc, `pow(x, 2)` and `x * x` disagree for about 0.06% of inputs. Overflow still raises. Recorded as `float_semantics` in `pyrock-report.json` |
 | `--python PATH` | The interpreter used to parse, to embed, and whose `sys.path` the program sees. Pass a virtualenv's `python` to use its packages |
 | `--out DIR` | Where `emit`/`build` write the Cargo project (default `.pyrock/<name>/` next to the source) |
 | `--target T` | `build` for a Rust target triple. `wasm32-wasip1` makes a `.wasm` file for a WASI runtime (wasmtime, Node, a browser shim like the playground's); the program must pass `--mode native-only`, and generators aren't supported there. Needs `rustup target add T` |

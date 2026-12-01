@@ -55,6 +55,17 @@ pub fn modulo(a: f64, b: f64) -> PyResult<f64> {
     Ok(m)
 }
 
+/// `x ** 2` / `x ** 3` under `--fast-float`: repeated multiplication instead of the C
+/// library's `pow`. Faster, and correctly rounded for squares, but on glibc it differs from
+/// CPython's `pow` in the last bit for some inputs. Overflow still raises as `pow` does.
+pub fn pow_small(a: f64, n: u32) -> PyResult<f64> {
+    let r = if n == 3 { a * a * a } else { a * a };
+    if r.is_infinite() && a.is_finite() {
+        return Err(Exc::new("OverflowError", "(34, 'Numerical result out of range')"));
+    }
+    Ok(r)
+}
+
 pub fn pow(a: f64, b: f64) -> PyResult<f64> {
     if b == 0.0 {
         return Ok(1.0);

@@ -21,6 +21,7 @@ extracts it to `~/.cache/pyrock/runtime/<hash>/` on first use, so it works from 
 
 ```sh
 pyrock run main.py [--release] [--mode native-only] [--no-wait] [-- args...]   # build + run (cached)
+#   --fast-float: x**2 / x**3 on floats as multiplication (faster; last bit may differ from CPython)
 pyrock build main.py [--release] [--out DIR]   # prints the executable path
 pyrock check main.py [--mode native-only]      # diagnostics only, no build (fast)
 pyrock explain main.py [--format json]         # imports, inferred generics, specializations, boundaries

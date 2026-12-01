@@ -119,7 +119,7 @@ These constructs become plain Rust with no Python objects involved:
   as tuples or lists of numbers. `hypot` and `dist` use CPython 3.12's `vector_norm`, so
   their results match bit for bit. `x ** 2` calls the C library's `pow`, as CPython does: on
   glibc that differs from `x * x` in the last bit for about 0.06% of inputs, so it is not
-  rewritten as a multiply.
+  rewritten as a multiply unless you pass `--fast-float`.
 * Container annotations on variables (`parts: list[str] = []`, `REG: dict[str, Agent] = {}`,
   `x: Optional[str] = None`) give a still-empty container its element types.
 * Dicts with literal string keys (`{"x": 1.0, "name": "a"}`) are compiled as structs with
