@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
+mod cache;
+
 const USAGE: &str = "\
 pyrock — ahead-of-time Python → Rust compiler
 
@@ -16,13 +18,18 @@ USAGE:
   pyrock explain <file.py> [--format text|json] [--mode ...]
   pyrock emit    <file.py> [--out DIR] [--mode ...]
   pyrock build   <file.py> [--out DIR] [--release] [--mode ...] [--target T]
-  pyrock run     <file.py> [--release] [--mode ...] [-- ARGS...]
+  pyrock run     <file.py> [--release] [--mode ...] [--no-wait] [-- ARGS...]
   pyrock bench   <file.py> [--runs N] [--min-speedup X] [--hardware]
 
 OPTIONS:
   --mode M          hybrid (default): code that can't be compiled runs in CPython;
                     native-only: report it as an error instead
   --release         build with optimizations (bench always does)
+  --no-wait         run: if the program changed since its last build, start it in
+                    CPython right away and build in the background (log:
+                    .pyrock/<name>/build.log); the next run uses the new build.
+                    Without it, run builds first. An unchanged program starts its
+                    last build immediately either way.
   --out DIR         where the generated Cargo project goes (default: .pyrock/<name>)
   --target T        build: a Rust target triple, e.g. wasm32-wasip1 for WebAssembly
                     (native-only programs; run the .wasm with a WASI runtime)
@@ -50,6 +57,7 @@ struct Opts {
     min_speedup: Option<f64>,
     hardware: bool,
     target: Option<String>,
+    no_wait: bool,
     passthrough: Vec<String>,
 }
 
@@ -79,6 +87,7 @@ fn parse_args() -> Result<Opts, String> {
         min_speedup: None,
         hardware: false,
         target: None,
+        no_wait: false,
         passthrough: vec![],
     };
     while let Some(a) = args.next() {
@@ -90,6 +99,7 @@ fn parse_args() -> Result<Opts, String> {
             "--runs" => o.runs = args.next().ok_or("--runs needs a value")?.parse().ok().filter(|&n| n > 0).ok_or("--runs needs a positive number")?,
             "--min-speedup" => o.min_speedup = Some(args.next().ok_or("--min-speedup needs a value")?.parse().map_err(|_| "--min-speedup needs a number")?),
             "--hardware" => o.hardware = true,
+            "--no-wait" => o.no_wait = true,
             "--target" => o.target = Some(args.next().ok_or("--target needs a value")?),
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -140,13 +150,79 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(&o) {
+    let result = run(&o);
+    // A background build started by `run --no-wait` frees its slot when done.
+    if let Some(lock) = std::env::var_os("PYROCK_BUILD_LOCK") {
+        let _ = std::fs::remove_file(lock);
+    }
+    match result {
         Ok(code) => code,
         Err(e) => {
             eprintln!("pyrock: {e}");
             ExitCode::from(1)
         }
     }
+}
+
+fn cache_settings(o: &Opts) -> cache::Settings<'_> {
+    cache::Settings { release: o.release, native_only: o.mode == Mode::NativeOnly, python: &o.python }
+}
+
+/// Replace this process with `program`, so signals (`kill %1`, a service
+/// manager's SIGTERM) and the exit status reach it directly instead of leaving
+/// it running behind a dead `pyrock`.
+fn exec(program: &Path, args: &[String]) -> Result<ExitCode, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = Command::new(program).args(args).exec();
+        Err(format!("failed to run {}: {err}", program.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = Command::new(program).args(args).status().map_err(|e| format!("failed to run {}: {e}", program.display()))?;
+        Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+    }
+}
+
+/// `run --no-wait` on a changed program: build in the background (one build per
+/// output directory at a time) and run the source with CPython meanwhile.
+fn run_while_building(o: &Opts, out_dir: &Path) -> Result<ExitCode, String> {
+    let log = out_dir.join("build.log");
+    if let Some(lock) = cache::BuildLock::acquire(out_dir) {
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(me);
+        cmd.arg("build").arg(&o.file).arg("--out").arg(out_dir).arg("--python").arg(&o.python);
+        if o.release {
+            cmd.arg("--release");
+        }
+        if o.mode == Mode::NativeOnly {
+            cmd.args(["--mode", "native-only"]);
+        }
+        let log_file = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+        let err_file = log_file.try_clone().map_err(|e| e.to_string())?;
+        cmd.env("PYROCK_BUILD_LOCK", lock.path()).stdin(std::process::Stdio::null()).stdout(log_file).stderr(err_file);
+        // Its own process group: Ctrl-C in the terminal stops the program, not the build.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        match cmd.spawn() {
+            Ok(child) => lock.set_owner(child.id()),
+            Err(e) => {
+                let _ = std::fs::remove_file(lock.path());
+                return Err(format!("cannot start the background build: {e}"));
+            }
+        }
+        eprintln!("pyrock: {} changed since its last build; running it with CPython while it builds (log: {})", o.file, explain::display_path(&log.display().to_string()));
+    } else {
+        eprintln!("pyrock: a build of {} is already running; running it with CPython meanwhile", o.file);
+    }
+    let mut args = vec![o.file.clone()];
+    args.extend(o.passthrough.iter().cloned());
+    // `exec` looks a bare `python3` up on PATH, as running it from a shell would.
+    exec(Path::new(&o.python), &args)
 }
 
 struct Compiled<'m> {
@@ -167,6 +243,16 @@ fn print_diags(files: &[String], d: &[Diagnostic]) {
 
 fn run(o: &Opts) -> Result<ExitCode, String> {
     let file_name = Path::new(&o.file).file_name().and_then(|s| s.to_str()).unwrap_or("main.py").to_string();
+    // An unchanged program starts its last build without parsing anything.
+    if o.cmd == "run" && o.target.is_none() {
+        let out_dir = o.out.clone().unwrap_or_else(|| default_out(&o.file));
+        if let Some(exe) = cache::lookup(&out_dir, &cache_settings(o)) {
+            return exec(&exe, &o.passthrough);
+        }
+        if o.no_wait {
+            return run_while_building(o, &out_dir);
+        }
+    }
     let parsed = pyrock_frontend::parse_file(&o.file, &o.python, o.mode)?;
     let Some(module) = parsed.module else {
         print_diags(&[o.file.clone()], &parsed.diagnostics);
@@ -236,24 +322,19 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             let exe = cargo_build(&out_dir, o.release, true, &o.python, o.target.as_deref())?;
+            if o.target.is_none() {
+                let mut sources: Vec<PathBuf> = module.files().into_iter().map(PathBuf::from).collect();
+                for x in &module.externs {
+                    sources.push(PathBuf::from(&x.path));
+                    sources.extend(x.header.iter().map(PathBuf::from));
+                }
+                cache::store(&out_dir, &cache_settings(o), &sources, &exe);
+            }
             if o.cmd == "build" {
                 println!("{}", exe.display());
                 return Ok(ExitCode::SUCCESS);
             }
-            // Replace this process with the program, so signals (`kill %1`,
-            // a service manager's SIGTERM) and the exit status reach it
-            // directly instead of leaving it running behind a dead `pyrock`.
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                let err = Command::new(&exe).args(&o.passthrough).exec();
-                Err(format!("failed to run {}: {err}", exe.display()))
-            }
-            #[cfg(not(unix))]
-            {
-                let status = Command::new(&exe).args(&o.passthrough).status().map_err(|e| e.to_string())?;
-                Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
-            }
+            exec(&exe, &o.passthrough)
         }
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }

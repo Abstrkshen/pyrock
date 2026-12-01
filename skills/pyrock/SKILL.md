@@ -20,7 +20,7 @@ extracts it to `~/.cache/pyrock/runtime/<hash>/` on first use, so it works from 
 ## Commands
 
 ```sh
-pyrock run main.py [--release] [--mode native-only] [-- args...]   # build + run
+pyrock run main.py [--release] [--mode native-only] [--no-wait] [-- args...]   # build + run (cached)
 pyrock build main.py [--release] [--out DIR]   # prints the executable path
 pyrock check main.py [--mode native-only]      # diagnostics only, no build (fast)
 pyrock explain main.py [--format json]         # imports, inferred generics, specializations, boundaries
@@ -37,6 +37,12 @@ Output layout: `.pyrock/<stem>/` next to the source holds `Cargo.toml`, `src/mai
 `.pyrock/<stem>/<stem>`. Cargo artifacts go in the shared cache `~/.cache/pyrock/target`
 (`PYROCK_TARGET_DIR` overrides). The first build anywhere compiles the runtime and PyO3,
 which takes a minute or two. Later builds are fast.
+
+Compile cache: `build`/`run` write `.pyrock/<stem>/pyrock-cache-<profile>.json`. A later
+`run` whose sources, neighbouring file names, mode, interpreter and pyrock binary are
+unchanged starts the old executable without parsing or Cargo. `run --no-wait` runs a changed
+program in CPython immediately and builds in the background (`build.log`); delete the stamp
+to force a rebuild.
 
 Requirements: `cargo` on PATH (in a non-login agent shell, run `export PATH=$HOME/.cargo/bin:$PATH`
 first), `python3` with `libpython3.x.so` if the program uses CPython, and a C compiler if it

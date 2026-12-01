@@ -4,6 +4,15 @@ The release workflow puts a version's section at the top of its GitHub release n
 
 ## Unreleased
 
+- `pyrock run` keeps a compile cache. When the program, the files it imports and the
+  build settings haven't changed since its last build, `run` starts that executable straight
+  away, without parsing, inferring or calling Cargo. With `--no-wait`, a changed program
+  runs in CPython at once while it builds in the background (log in
+  `.pyrock/<name>/build.log`), and the next `run` uses the new build. Without the flag, `run`
+  still builds first. Measured on a 300-line simulation: 204 ms on a cache hit, the same as
+  starting the executable directly, against 1.9 s for a rebuild.
+- Fix: `range(self.attr)` (any bound that reads an attribute) inside a comprehension
+  generated Rust that didn't compile.
 - `pyrock build --target wasm32-wasip1` compiles a native-only program to WebAssembly, for
   any WASI runtime. Generators aren't supported there, because WebAssembly can't switch
   stacks: creating one raises `RuntimeError`.

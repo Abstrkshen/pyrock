@@ -186,6 +186,62 @@ fn interop() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// `pyrock run` compile cache: an unchanged program starts its last build without
+/// Cargo (proved by `CARGO=false`); an edit or a new module next to it rebuilds;
+/// `--no-wait` runs CPython at once and leaves a build for the next run.
+#[test]
+fn compile_cache() {
+    let dir = root().join("target/pyrock-tests/cache");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.py");
+    std::fs::write(dir.join("helper.py"), "def f(x):\n    return x * 2\n").unwrap();
+    std::fs::write(&main, "from helper import f\n\nprint(f(21))\n").unwrap();
+    let run = |cargo_ok: bool, extra: &[&str]| {
+        let mut c = pyrock();
+        c.arg("run").arg(&main).args(extra);
+        if !cargo_ok {
+            c.env("CARGO", "false");
+        }
+        c.output().unwrap()
+    };
+    let out = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).to_string();
+
+    let first = run(true, &[]);
+    assert!(first.status.success(), "first run: {}", String::from_utf8_lossy(&first.stderr));
+    assert_eq!(out(&first), "42\n");
+
+    let hit = run(false, &[]);
+    assert!(hit.status.success(), "unchanged program must not need cargo: {}", String::from_utf8_lossy(&hit.stderr));
+    assert_eq!(out(&hit), "42\n");
+
+    std::fs::write(dir.join("helper.py"), "def f(x):\n    return x * 3\n").unwrap();
+    let edited = run(false, &[]);
+    assert!(!edited.status.success(), "an edited import must rebuild (cargo was disabled, so the build fails)");
+    assert_eq!(out(&run(true, &[])), "63\n");
+
+    std::fs::write(dir.join("unrelated.py"), "").unwrap();
+    assert!(!run(false, &[]).status.success(), "a new module next to the sources must rebuild");
+    assert!(run(true, &[]).status.success());
+
+    // --no-wait: CPython output now, a background build for next time.
+    std::fs::write(&main, "from helper import f\n\nprint(f(1))\n").unwrap();
+    let now = run(true, &["--no-wait"]);
+    assert!(now.status.success());
+    assert_eq!(out(&now), "3\n");
+    assert!(String::from_utf8_lossy(&now.stderr).contains("running it with CPython"), "{}", String::from_utf8_lossy(&now.stderr));
+    let lock = dir.join(".pyrock/main/.pyrock-building");
+    let start = std::time::Instant::now();
+    while lock.exists() && start.elapsed() < std::time::Duration::from_secs(300) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!lock.exists(), "background build did not finish");
+    let after = run(false, &["--no-wait"]);
+    assert!(after.status.success(), "the background build must be used: {}", String::from_utf8_lossy(&after.stderr));
+    assert_eq!(out(&after), "3\n");
+    assert!(after.stderr.is_empty(), "a cache hit prints nothing of its own");
+}
+
 /// `--python` given as a relative path must still reach PyO3's build script,
 /// which cargo runs from another directory (regression: the README form
 /// `--python ../.venv/bin/python` failed at `run`).

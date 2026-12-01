@@ -78,7 +78,7 @@ Code, Codex and Cursor.
 ```sh
 pyrock check   main.py [--mode native-only]          # diagnostics only, no build (fast)
 pyrock explain main.py [--format json]               # imports, inferred types, boundaries
-pyrock run     main.py [--release] [--mode native-only] [-- ARGS...]
+pyrock run     main.py [--release] [--mode native-only] [--no-wait] [-- ARGS...]
 pyrock build   main.py [--release] [--out DIR]       # prints the executable's path
 pyrock build   main.py --mode native-only --target wasm32-wasip1   # WebAssembly (WASI)
 pyrock emit    main.py [--out DIR]                   # write the Cargo project, don't build
@@ -96,6 +96,11 @@ directory are compiled into the same executable. A typical session:
    **CPython boundaries**: each line of your program that will run through Python.
 3. **`pyrock run main.py`** builds and runs. Arguments after `--` go to your program. Output,
    exit status and the final `Kind: message` line of an uncaught exception match `python3`.
+   When nothing changed since the last build (the program, the files it imports, the files
+   next to them, the mode, the interpreter, the pyrock binary), `run` starts that build
+   immediately without parsing or calling Cargo. **`--no-wait`** handles a changed program
+   by running it in CPython right away and building in the background
+   (`.pyrock/<name>/build.log`); the next `run` uses the new build.
 4. **`pyrock run main.py --release`** turns on optimizations; use it to measure speed.
    **`pyrock bench main.py`** times the program against CPython. It reports a speedup only
    when both runs exit 0 and print the same output, and fails otherwise.
