@@ -1405,6 +1405,11 @@ impl<'a, 'p> FnEmitter<'a, 'p> {
                 code
             }
             ExprKind::Call { callee, args, order } => {
+                if let Callee::Builtin(b @ (Builtin::Min | Builtin::Max)) = callee {
+                    if let Some(code) = self.fold_comp(b.name(), args, t) {
+                        return (code, t);
+                    }
+                }
                 let vals: Vec<(String, Ty)> = args.iter().map(|a| self.expr(a)).collect();
                 match callee {
                     Callee::Func(fid) => {
@@ -1974,6 +1979,19 @@ impl FnEmitter<'_, '_> {
         let i = |v: &(String, Ty)| as_int(&v.0, ops_base(v.1));
         match name {
             "hypot" => format!("rt::math::hypot(&[{}])?", vals.iter().map(f).collect::<Vec<_>>().join(", ")),
+            "dist" => {
+                // Each point as a Vec<f64> (ints and bools converted as CPython's float()).
+                let point = |v: &(String, Ty)| {
+                    let el = pyrock_infer::native::iter_elem(v.1).unwrap_or(Ty::Float);
+                    let items = coll::iter_vec(&v.0, v.1);
+                    if el == Ty::Float {
+                        items
+                    } else {
+                        format!("{items}.into_iter().map(|__e| {}).collect::<Vec<f64>>()", as_float("__e", el))
+                    }
+                };
+                format!("rt::math::dist(&{}, &{})?", point(&vals[0]), point(&vals[1]))
+            }
             "gcd" | "lcm" => format!("rt::math::{name}(&[{}])?", vals.iter().map(i).collect::<Vec<_>>().join(", ")),
             // An int argument is already integral.
             "floor" | "ceil" | "trunc" if matches!(ops_base(vals[0].1), Ty::Int | Ty::Bool) => i(&vals[0]),

@@ -115,7 +115,11 @@ These constructs become plain Rust with no Python objects involved:
 * A variable or field that holds an int on some paths and a float on others is a native
   `int | float` (each operation keeps exact int or float semantics).
 * `math` functions and constants on native numbers (with CPython's domain/range errors);
-  an `import math` used only that way needs no CPython.
+  an `import math` used only that way needs no CPython. `math.dist` takes two points given
+  as tuples or lists of numbers. `hypot` and `dist` use CPython 3.12's `vector_norm`, so
+  their results match bit for bit. `x ** 2` calls the C library's `pow`, as CPython does: on
+  glibc that differs from `x * x` in the last bit for about 0.06% of inputs, so it is not
+  rewritten as a multiply.
 * Container annotations on variables (`parts: list[str] = []`, `REG: dict[str, Agent] = {}`,
   `x: Optional[str] = None`) give a still-empty container its element types.
 * Dicts with literal string keys (`{"x": 1.0, "name": "a"}`) are compiled as structs with

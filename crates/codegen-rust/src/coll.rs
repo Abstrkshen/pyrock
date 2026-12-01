@@ -646,6 +646,11 @@ impl FnEmitter<'_, '_> {
 
     /// A CPython builtin with a native implementation.
     pub(crate) fn native_builtin(&mut self, name: &str, args: &[Expr], kwargs: &[(String, Expr)], t: Ty) -> String {
+        if kwargs.is_empty() && matches!(name, "min" | "max" | "sum") {
+            if let Some(code) = self.fold_comp(name, args, t) {
+                return code;
+            }
+        }
         let vals: Vec<(String, Ty)> = args.iter().map(|a| self.expr(a)).collect();
         // A native instance iterated by the builtin: through its `__iter__`.
         let vals: Vec<(String, Ty)> = vals
@@ -878,6 +883,13 @@ impl FnEmitter<'_, '_> {
             parts.extend((ts.len() - after..ts.len()).map(|i| format!("__t.{i}")));
             return format!("{{ let __t = {v}; ({},) }}", parts.join(", "));
         }
+        // A list or variable-length tuple (`tuple[float, ...]`) without a starred
+        // target: check the length, then read the items in place instead of copying
+        // the sequence into a new Vec (an allocation per unpack, e.g. `x, z = points[k]`).
+        if star.is_none() && matches!(vt.as_comp(), Some(Comp::TupleVar(_) | Comp::List(_))) {
+            let parts: Vec<String> = (0..n).map(|i| format!("__v.get({i})?")).collect();
+            return format!("{{ let __v = {v}; rt::coll::unpack_check(__v.len() as usize, {n}, false)?; ({},) }}", parts.join(", "));
+        }
         let mut parts = Vec::new();
         for i in 0..n {
             if Some(i) == star {
@@ -894,19 +906,10 @@ impl FnEmitter<'_, '_> {
         )
     }
 
-    /// A comprehension, built eagerly in a block expression.
-    pub(crate) fn comp(&mut self, kind: CompKind, elt: &Expr, val: Option<&Expr>, gens: &[CompFor], t: Ty) -> String {
-        let r = format!("__r{}", self.fresh());
+    /// The nested `for` headers (with unpacking and `if` filters) of a comprehension,
+    /// and the braces that close them.
+    fn comp_loops(&mut self, gens: &[CompFor]) -> (String, String) {
         let mut code = String::new();
-        let empty = match kind {
-            CompKind::List | CompKind::Gen => format!("rt::List::<{}>::new()", t.list_elem().unwrap().rust()),
-            CompKind::Set => format!("rt::Set::<{}>::new()", t.set_elem().unwrap().rust()),
-            CompKind::Dict => {
-                let (k, v) = t.dict_kv().unwrap();
-                format!("rt::Dict::<{}, {}>::new()", k.rust(), v.rust())
-            }
-        };
-        write!(code, "{{ let {r} = {empty}; ").unwrap();
         let mut closers = String::new();
         for g in gens {
             let it = self.ty(&g.iter);
@@ -946,6 +949,52 @@ impl FnEmitter<'_, '_> {
             code.push_str(&buf.replace('\n', " "));
             closers.push_str("} ");
         }
+        (code, closers)
+    }
+
+    /// `min`/`max`/`sum` of a generator expression (lowered to a list comprehension):
+    /// fold each item as the loop yields it instead of building a list, as CPython's
+    /// builtins consume a generator. Only for int, float, str and bool items, whose
+    /// comparisons and additions have no side effects, so folding early can't be told
+    /// apart from collecting first. None when the call doesn't qualify.
+    pub(crate) fn fold_comp(&mut self, name: &str, args: &[Expr], t: Ty) -> Option<String> {
+        let [arg] = args else { return None };
+        let ExprKind::Comp { kind: CompKind::List | CompKind::Gen, elt, gens, .. } = &arg.kind else { return None };
+        let e = self.ty(arg).list_elem()?;
+        if !matches!(e, Ty::Int | Ty::Float | Ty::Str | Ty::Bool) {
+            return None;
+        }
+        let (init, finish, push_ty) = match name {
+            "min" | "max" if t == e => (format!("rt::coll::MinAcc::<{}>::new({})", e.rust(), name == "max"), "__acc.finish()?".to_string(), e),
+            "sum" if t == Ty::Float && e == Ty::Float => ("rt::coll::SumFloat::new(0.0)".to_string(), "__acc.finish()".to_string(), Ty::Float),
+            "sum" if t == Ty::Int && e == Ty::Int => ("0_i64".to_string(), "__acc".to_string(), Ty::Int),
+            _ => return None,
+        };
+        let (head, closers) = self.comp_loops(gens);
+        let x = self.expr_as(elt, push_ty);
+        let push = match name {
+            "sum" if t == Ty::Int => format!("__acc = rt::int::add(__acc, {x})?;"),
+            "sum" => format!("__acc.push({x});"),
+            _ => format!("__acc.push({x})?;"),
+        };
+        Some(format!("{{ let mut __acc = {init}; {head}{push} {closers}{finish} }}"))
+    }
+
+    /// A comprehension, built eagerly in a block expression.
+    pub(crate) fn comp(&mut self, kind: CompKind, elt: &Expr, val: Option<&Expr>, gens: &[CompFor], t: Ty) -> String {
+        let r = format!("__r{}", self.fresh());
+        let mut code = String::new();
+        let empty = match kind {
+            CompKind::List | CompKind::Gen => format!("rt::List::<{}>::new()", t.list_elem().unwrap().rust()),
+            CompKind::Set => format!("rt::Set::<{}>::new()", t.set_elem().unwrap().rust()),
+            CompKind::Dict => {
+                let (k, v) = t.dict_kv().unwrap();
+                format!("rt::Dict::<{}, {}>::new()", k.rust(), v.rust())
+            }
+        };
+        write!(code, "{{ let {r} = {empty}; ").unwrap();
+        let (head, closers) = self.comp_loops(gens);
+        code.push_str(&head);
         match kind {
             CompKind::List | CompKind::Gen => {
                 let x = self.expr_as(elt, t.list_elem().unwrap());

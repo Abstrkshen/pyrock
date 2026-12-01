@@ -832,6 +832,21 @@ pub const READ_ONLY_CALLS: &[&str] = &[
 pub fn math_call(name: &str, args: &[Ty], kwargs: &[(String, Ty)]) -> Option<Result<Ty, String>> {
     let num = |t: Ty| t.is_number();
     let int = |t: Ty| matches!(t, Ty::Int | Ty::Bool);
+    if name == "dist" {
+        // Two points: tuples or lists of numbers (CPython converts any iterable to a
+        // tuple; sets are left to CPython, whose iteration order they would need).
+        // `Never` (nothing known yet, while inference iterates) must not count as
+        // "not a point": an early refusal would box the result and stick.
+        let item = |t: Ty| num(t) || t.is_never();
+        let point = |t: &Ty| {
+            t.is_never()
+                || match t.tuple_items() {
+                    Some(items) => items.iter().all(|x| item(*x)),
+                    None => matches!(t.as_comp(), Some(Comp::List(e) | Comp::TupleVar(e)) if item(e)),
+                }
+        };
+        return (args.len() == 2 && kwargs.is_empty() && args.iter().all(point)).then_some(Ok(Ty::Float));
+    }
     if !args.iter().all(|t| num(*t)) || !kwargs.iter().all(|(_, t)| num(*t)) {
         return None;
     }

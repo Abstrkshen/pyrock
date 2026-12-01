@@ -1,0 +1,14 @@
+pyrock explain tests/golden/math_dist_points.py   (mode: hybrid, parsed with CPython 3.12.3)
+
+Imports
+  math  -> cpython
+
+Inferred generic signatures
+  resample(A, B) -> R where TrueDiv(object, B, R1), Add(object, B, object)
+
+Specializations (reachable from module entry)
+  native  resample(control: list[tuple[int, int]], step: float) -> tuple[int, float]  resample__list_tup2_int_int_float effects: may_raise
+
+Summary: 1 native, 0 bridged specialization(s); module body native; 0 linked Rust/C module(s)
+Runtime: no CPython needed
+Int semantics: i64 subset with checked arithmetic (OverflowError instead of promotion)

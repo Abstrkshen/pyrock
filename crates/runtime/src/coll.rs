@@ -1184,6 +1184,63 @@ pub fn sum_float(v: Vec<f64>, start: f64) -> f64 {
     s + c
 }
 
+/// Streaming `min`/`max` over a generator expression the loop feeds item by item
+/// (as CPython's builtin pulls them), without building a list first. Same rules
+/// as [`min_of`]: the first extreme item wins.
+pub struct MinAcc<T> {
+    best: Option<T>,
+    want_max: bool,
+}
+
+impl<T: PyOrd + PyFmt> MinAcc<T> {
+    pub fn new(want_max: bool) -> Self {
+        MinAcc { best: None, want_max }
+    }
+
+    pub fn push(&mut self, x: T) -> PyResult<()> {
+        let better = match &self.best {
+            None => true,
+            Some(b) if self.want_max => x.py_cmp(b)? == Ordering::Greater,
+            Some(b) => x.py_cmp(b)? == Ordering::Less,
+        };
+        if better {
+            self.best = Some(x);
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> PyResult<T> {
+        let want_max = self.want_max;
+        self.best.ok_or_else(|| Exc::new("ValueError", format!("{}() iterable argument is empty", if want_max { "max" } else { "min" })))
+    }
+}
+
+/// Streaming `sum(floats)`: the same Neumaier summation as [`sum_float`].
+pub struct SumFloat {
+    s: f64,
+    c: f64,
+}
+
+impl SumFloat {
+    pub fn new(start: f64) -> Self {
+        SumFloat { s: start, c: 0.0 }
+    }
+
+    pub fn push(&mut self, x: f64) {
+        let t = self.s + x;
+        if self.s.abs() >= x.abs() {
+            self.c += (self.s - t) + x;
+        } else {
+            self.c += (x - t) + self.s;
+        }
+        self.s = t;
+    }
+
+    pub fn finish(self) -> f64 {
+        self.s + self.c
+    }
+}
+
 /// Characters of a str, for iteration.
 pub fn chars(s: &Str) -> Vec<Str> {
     s.chars().map(crate::string::char_str).collect()

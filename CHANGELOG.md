@@ -13,6 +13,17 @@ The release workflow puts a version's section at the top of its GitHub release n
   starting the executable directly, against 1.9 s for a rebuild.
 - Fix: `range(self.attr)` (any bound that reads an attribute) inside a comprehension
   generated Rust that didn't compile.
+- `math.dist` is native. Before, it went through CPython, and the untyped result spread to
+  every variable computed from it: in a racing game's track code, 20 of 25 functions ended
+  up bridged, and the program ran 8x slower than CPython.
+- Fix: `math.hypot` now computes exactly as CPython 3.12. It used a simpler formula that gave
+  a different last bit for 11,704 of 60,003 test cases, and `hypot(nan)` returned `0.0`.
+- `min`, `max` and `sum` of a generator expression over ints, floats, strings or bools add
+  up the items as the loop produces them, without building a list first.
+- Unpacking a list or a `tuple[float, ...]` (`x, z = points[k]`) reads the items in place.
+  Before, each unpack copied the sequence into a new heap allocation.
+- Speed on the unmodified game simulation (8 AI cars, 120 s at 60 Hz): 4.55x CPython, up
+  from 0.12x (with `math.dist` bridged) and 3.95x (with `math.dist` hand-replaced).
 - `pyrock build --target wasm32-wasip1` compiles a native-only program to WebAssembly, for
   any WASI runtime. Generators aren't supported there, because WebAssembly can't switch
   stacks: creating one raises `RuntimeError`.
