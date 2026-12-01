@@ -210,7 +210,12 @@ fn lib_output() {
     let names: Vec<&str> = desc["functions"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["path_length", "scaled", "label", "counts"]);
     let skipped: Vec<String> = desc["not_exported"].as_array().unwrap().iter().map(|x| format!("{}: {}", x["name"].as_str().unwrap(), x["reason"].as_str().unwrap())).collect();
-    for want in ["Shape: classes", "shout: ", "unused: never called"] {
+    // Classes cross too (format 2): Shape, with its attribute and constructor.
+    assert_eq!(desc["format"], 2);
+    assert_eq!(desc["classes"][0]["name"], "Shape");
+    assert_eq!(desc["classes"][0]["attributes"][0]["name"], "n");
+    assert_eq!(desc["classes"][0]["constructors"].as_array().unwrap().len(), 1);
+    for want in ["shout: ", "unused: never called"] {
         assert!(skipped.iter().any(|s| s.starts_with(want)), "missing `{want}` in {skipped:?}");
     }
     assert!(skipped.iter().any(|s| s.starts_with("shout") && s.contains("I/O")), "{skipped:?}");

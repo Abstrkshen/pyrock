@@ -22,6 +22,12 @@ The release workflow puts a version's section at the top of its GitHub release n
   up the items as the loop produces them, without building a list first.
 - Unpacking a list or a `tuple[float, ...]` (`x, z = points[k]`) reads the items in place.
   Before, each unpack copied the sequence into a new heap allocation.
+- `pyrock lib` exports classes (constructors, methods, properties, attribute getters and
+  setters), optional values, and variants without trailing defaults; `--export-all` exports
+  every compiled module. It infers in hybrid mode and emits only code that never reaches
+  CPython, reporting the rest per function or module, so one CPython import no longer stops
+  the whole library. Compiled loops in libraries poll the host's interrupt check
+  (`rt::set_interrupt_check`). `pyrock-lib.json` is format 2.
 - `pyrock lib <entry.py> --export MOD,...` writes a Rust library crate exposing those
   modules' top-level functions, plus `pyrock-lib.json` describing every export (types as
   JSON, effects, sources) and what wasn't exported and why. The crate has no PyO3, so a host

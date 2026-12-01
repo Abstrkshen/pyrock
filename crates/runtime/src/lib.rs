@@ -131,6 +131,30 @@ impl<T> Shared<T> {
     }
 }
 
+/// A host's check for "stop now" (a deadline or a cancellation), polled by compiled
+/// loops: `Some(reason)` raises `TimeoutError(reason)` in the compiled code.
+pub type InterruptCheck = fn() -> Option<String>;
+
+static INTERRUPT: Shared<(Option<InterruptCheck>, u32)> = Shared::new((None, 0));
+
+/// Registers the host's interrupt check (`pyrock lib` hosts such as PRDK).
+pub fn set_interrupt_check(check: InterruptCheck) {
+    INTERRUPT.with(|s| s.0 = Some(check));
+}
+
+/// One loop iteration in a library build: every 1024th asks the host whether to stop.
+#[inline]
+pub fn tick() -> PyResult<()> {
+    let due = INTERRUPT.with(|s| {
+        s.1 = s.1.wrapping_add(1);
+        if s.1 & 1023 == 0 { s.0 } else { None }
+    });
+    match due.and_then(|check| check()) {
+        Some(reason) => Err(Exc::new("TimeoutError", reason)),
+        None => Ok(()),
+    }
+}
+
 /// A module-level variable kept in a global cell.
 pub type Global<T> = Shared<Option<T>>;
 

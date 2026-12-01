@@ -20,7 +20,7 @@ USAGE:
   pyrock build   <file.py> [--out DIR] [--release] [--mode ...] [--target T]
   pyrock run     <file.py> [--release] [--mode ...] [--no-wait] [-- ARGS...]
   pyrock bench   <file.py> [--runs N] [--min-speedup X] [--hardware]
-  pyrock lib     <entry.py> --export MOD[,MOD...] [--out DIR] [--fast-float]
+  pyrock lib     <entry.py> (--export MOD[,MOD...] | --export-all) [--out DIR] [--fast-float]
 
 OPTIONS:
   --mode M          hybrid (default): code that can't be compiled runs in CPython;
@@ -68,6 +68,7 @@ struct Opts {
     no_wait: bool,
     fast_float: bool,
     export: Vec<String>,
+    export_all: bool,
     passthrough: Vec<String>,
 }
 
@@ -100,6 +101,7 @@ fn parse_args() -> Result<Opts, String> {
         no_wait: false,
         fast_float: false,
         export: vec![],
+        export_all: false,
         passthrough: vec![],
     };
     while let Some(a) = args.next() {
@@ -113,6 +115,7 @@ fn parse_args() -> Result<Opts, String> {
             "--hardware" => o.hardware = true,
             "--no-wait" => o.no_wait = true,
             "--fast-float" => o.fast_float = true,
+            "--export-all" => o.export_all = true,
             "--export" => o.export.extend(args.next().ok_or("--export needs a value")?.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty())),
             "--target" => o.target = Some(args.next().ok_or("--target needs a value")?),
             "-h" | "--help" => {
@@ -146,11 +149,11 @@ fn parse_args() -> Result<Opts, String> {
         return Err(format!("missing input file\n\n{USAGE}"));
     }
     if o.cmd == "lib" {
-        if o.export.is_empty() {
+        if o.export.is_empty() && !o.export_all {
             return Err("lib needs --export MOD[,MOD...]: the modules whose functions the library exposes".into());
         }
-        // A library is linked into a host that owns CPython: it must not need one itself.
-        o.mode = Mode::NativeOnly;
+        // Inference runs in hybrid mode: what would need CPython is reported and left
+        // out of the library (which never links Python), instead of failing it.
     }
     // A relative interpreter path (`../.venv/bin/python`) must survive cargo running
     // PyO3's build script from another directory. `absolute`, not `canonicalize`:
@@ -363,7 +366,7 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
         "lib" => {
             if has_errors(&diagnostics) {
                 print_diags(&files, &diagnostics);
-                eprintln!("pyrock: a library must compile fully native (no CPython); fix the errors above or leave those modules in Python");
+                eprintln!("pyrock: the program has errors pyrock can't work around; fix them or leave those modules in Python");
                 return Ok(ExitCode::from(1));
             }
             let c = compiled.unwrap();
@@ -378,7 +381,8 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
 /// generates its own Python bindings (PRDK).
 fn lib(o: &Opts, module: &pyrock_ir::Module, c: &Compiled, file_name: &str) -> Result<ExitCode, String> {
     let mut units = Vec::new();
-    for name in &o.export {
+    let all: Vec<String> = module.units.iter().skip(1).map(|u| u.name.clone()).collect();
+    for name in if o.export_all { &all } else { &o.export } {
         match module.units.iter().position(|u| &u.name == name) {
             Some(0) => return Err(format!("`{name}` is the entry file; export the modules it imports")),
             Some(u) => units.push(u),
@@ -393,7 +397,7 @@ fn lib(o: &Opts, module: &pyrock_ir::Module, c: &Compiled, file_name: &str) -> R
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
         p.parent().unwrap_or(Path::new(".")).join(".pyrock").join(format!("{stem}-lib"))
     });
-    let opts = pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float };
+    let opts = pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float, interrupt_checks: true };
     let (emitted, exports, skipped) = pyrock_codegen_rust::emit_lib(&c.prog, &c.plan, file_name, &units, opts);
     std::fs::create_dir_all(out.join("src")).map_err(|e| e.to_string())?;
     let rt = runtime_path()?;
@@ -413,28 +417,66 @@ fn lib(o: &Opts, module: &pyrock_ir::Module, c: &Compiled, file_name: &str) -> R
             let _ = std::fs::remove_file(out.join("build.rs"));
         }
     }
-    let effects = |id: usize| c.plan.entries.iter().find(|e| e.spec_id == id).map(|e| e.effects.clone()).unwrap_or_default();
     let mut sources: Vec<String> = module.files().into_iter().map(|f| std::path::absolute(&f).map(|p| p.display().to_string()).unwrap_or(f)).collect();
     for x in &module.externs {
         sources.push(x.path.clone());
         sources.extend(x.header.iter().cloned());
     }
+    use pyrock_codegen_rust::ExportKind as K;
+    let tj = |t: pyrock_ir::Ty| ty_json(module, t);
+    let entry_json = |e: &pyrock_codegen_rust::Export, skip_self: bool| {
+        serde_json::json!({
+            "name": e.name, "symbol": e.symbol, "line": e.line,
+            "kind": match e.kind { K::Function => "function", K::Constructor => "constructor", K::Method => "method", K::Property => "property", K::Getter => "get", K::Setter => "set" },
+            "params": e.params.iter().skip(usize::from(skip_self)).map(|(n, t)| serde_json::json!({"name": n, "type": tj(*t)})).collect::<Vec<_>>(),
+            "returns": tj(e.ret),
+            "effects": e.effects,
+        })
+    };
+    let mut classes: Vec<serde_json::Value> = Vec::new();
+    for e in exports.iter().filter(|e| e.class.is_some()) {
+        let (m, c) = (&e.module, e.class.as_deref().unwrap());
+        let idx = match classes.iter().position(|x| x["module"] == m.as_str() && x["name"] == c) {
+            Some(i) => i,
+            None => {
+                let cd = module.classes.iter().find(|cd| cd.name.rsplit('.').next() == Some(c) && module.units[cd.unit].name == *m).unwrap();
+                classes.push(serde_json::json!({"module": m, "name": c, "rust": cd.rust, "constructors": [], "methods": [], "attributes": []}));
+                classes.len() - 1
+            }
+        };
+        let x = &mut classes[idx];
+        match e.kind {
+            K::Constructor => x["constructors"].as_array_mut().unwrap().push(entry_json(e, false)),
+            K::Method | K::Property => x["methods"].as_array_mut().unwrap().push(entry_json(e, true)),
+            K::Getter => x["attributes"].as_array_mut().unwrap().push(serde_json::json!({"name": e.name, "type": tj(e.ret), "get": e.symbol})),
+            K::Setter => {
+                if let Some(a) = x["attributes"].as_array_mut().unwrap().iter_mut().find(|a| a["name"] == e.name.as_str()) {
+                    a["set"] = serde_json::json!(e.symbol);
+                }
+            }
+            K::Function => {}
+        }
+    }
     let desc = serde_json::json!({
-        "format": 1,
+        "format": 2,
         "pyrock_version": env!("CARGO_PKG_VERSION"),
         "entry": o.file,
         "crate": name,
         "runtime": rt.display().to_string(),
         "float_semantics": if o.fast_float { "fast" } else { "cpython" },
         "int_semantics": "i64-checked",
+        "interrupt": "rt::set_interrupt_check (polled every 1024 loop iterations)",
         "sources": sources,
-        "modules": o.export,
-        "functions": exports.iter().map(|e| serde_json::json!({
-            "module": e.module, "name": e.name, "symbol": e.symbol, "line": e.line,
-            "params": e.params.iter().map(|(n, t)| serde_json::json!({"name": n, "type": ty_json(*t)})).collect::<Vec<_>>(),
-            "returns": ty_json(e.ret),
-            "effects": effects(e.spec_id),
+        "modules": units.iter().map(|&u| serde_json::json!({
+            "name": module.units[u].name,
+            "path": std::path::absolute(&module.units[u].path).map(|p| p.display().to_string()).unwrap_or_else(|_| module.units[u].path.clone()),
         })).collect::<Vec<_>>(),
+        "functions": exports.iter().filter(|e| e.kind == K::Function).map(|e| {
+            let mut j = entry_json(e, false);
+            j["module"] = serde_json::json!(e.module);
+            j
+        }).collect::<Vec<_>>(),
+        "classes": classes,
         "not_exported": skipped.iter().map(|x| serde_json::json!({"module": x.module, "name": x.name, "reason": x.reason})).collect::<Vec<_>>(),
     });
     write_if_changed(&out.join("pyrock-lib.json"), &serde_json::to_string_pretty(&desc).unwrap())?;
@@ -451,12 +493,14 @@ fn lib(o: &Opts, module: &pyrock_ir::Module, c: &Compiled, file_name: &str) -> R
     for x in &skipped {
         eprintln!("pyrock: not exported: {}.{}: {}", x.module, x.name, x.reason);
     }
-    println!("{}: {} function(s) exported from {}", out.display(), exports.len(), o.export.join(", "));
+    let names: Vec<&str> = units.iter().map(|&u| module.units[u].name.as_str()).collect();
+    println!("{}: {} function(s) exported from {}", out.display(), exports.len(), names.join(", "));
     Ok(ExitCode::SUCCESS)
 }
 
-/// A boundary type as structured JSON (`{"kind": "list", "item": {"kind": "float"}}`).
-fn ty_json(t: pyrock_ir::Ty) -> serde_json::Value {
+/// A boundary type as structured JSON (`{"kind": "list", "item": {"kind": "float"}}`,
+/// `{"kind": "class", "module": "car", "name": "Car", "rust": "car_Car"}`).
+fn ty_json(module: &pyrock_ir::Module, t: pyrock_ir::Ty) -> serde_json::Value {
     use pyrock_ir::{Comp, Ty};
     let kind = |k: &str| serde_json::json!({"kind": k});
     match t {
@@ -465,11 +509,16 @@ fn ty_json(t: pyrock_ir::Ty) -> serde_json::Value {
         Ty::Bool => kind("bool"),
         Ty::Str => kind("str"),
         Ty::None => kind("none"),
+        _ if t.union_members().is_none() && t.class_id().is_some() => {
+            let cd = module.class(t.class_id().unwrap());
+            serde_json::json!({"kind": "class", "module": module.units[cd.unit].name, "name": cd.name.rsplit('.').next().unwrap_or(&cd.name), "rust": cd.rust})
+        }
         _ => match t.as_comp() {
-            Some(Comp::List(e)) => serde_json::json!({"kind": "list", "item": ty_json(e)}),
-            Some(Comp::TupleVar(e)) => serde_json::json!({"kind": "tuple", "item": ty_json(e)}),
-            Some(Comp::Tuple(items)) => serde_json::json!({"kind": "tuple", "items": items.iter().map(|x| ty_json(*x)).collect::<Vec<_>>()}),
-            Some(Comp::Dict(k, v)) => serde_json::json!({"kind": "dict", "key": ty_json(k), "value": ty_json(v)}),
+            Some(Comp::List(e)) => serde_json::json!({"kind": "list", "item": ty_json(module, e)}),
+            Some(Comp::TupleVar(e)) => serde_json::json!({"kind": "tuple", "item": ty_json(module, e)}),
+            Some(Comp::Tuple(items)) => serde_json::json!({"kind": "tuple", "items": items.iter().map(|x| ty_json(module, *x)).collect::<Vec<_>>()}),
+            Some(Comp::Dict(k, v)) => serde_json::json!({"kind": "dict", "key": ty_json(module, k), "value": ty_json(module, v)}),
+            Some(Comp::Opt(e)) => serde_json::json!({"kind": "optional", "item": ty_json(module, e)}),
             _ => serde_json::json!({"kind": "unsupported", "py": t.py_name()}),
         },
     }
@@ -572,7 +621,7 @@ fn python_framework_prefix(python: &str) -> Option<String> {
 
 fn write_project(o: &Opts, py: &str, module: &pyrock_ir::Module, c: &Compiled, out: &Path, file_name: &str) -> Result<(), String> {
     let py_paths = if c.plan.uses_python { python_paths(&o.python, &module.root_dir) } else { vec![] };
-    let emitted = pyrock_codegen_rust::emit_with(&c.prog, &c.plan, file_name, &py_paths, pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float });
+    let emitted = pyrock_codegen_rust::emit_with(&c.prog, &c.plan, file_name, &py_paths, pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float, ..Default::default() });
     std::fs::create_dir_all(out.join("src")).map_err(|e| e.to_string())?;
     let rt = runtime_path()?;
     let features = if c.plan.uses_python { ", features = [\"python\"]" } else { "" };

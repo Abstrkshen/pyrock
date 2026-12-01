@@ -937,6 +937,9 @@ impl FnEmitter<'_, '_> {
                 }
             };
             write!(code, "for __v{n} in {source} {{ ").unwrap();
+            if self.opts.interrupt_checks {
+                code.push_str("rt::tick()?; ");
+            }
             let mut buf = String::new();
             self.assign(&g.var, format!("__v{n}"), el, 0, &mut buf);
             for st in &g.unpack {

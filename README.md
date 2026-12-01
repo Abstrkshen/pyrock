@@ -150,19 +150,24 @@ embedded one. At run time, `PYROCK_SYS_PATH` replaces a hybrid executable's comp
 
 ### Library output (`pyrock lib`)
 
-`pyrock lib main.py --export geo` writes a Rust library crate (`.pyrock/main-lib/`) with one
-`pub fn` per specialization of `geo.py`'s top-level functions, for a host program that makes
-its own Python bindings (PRDK does). `main.py` is only where the argument types come from:
-its calls to `geo` are what gets compiled. The crate depends on pyrock's runtime **without
-PyO3**, so it links into a program using any PyO3 version, and the build fails if the
-modules can't compile fully native.
+`pyrock lib main.py --export geo` (or `--export-all`) writes a Rust library crate
+(`.pyrock/main-lib/`) for a host program that makes its own Python bindings (PRDK does). `main.py`
+is only where the argument types come from: its calls are what gets compiled. The crate depends on
+pyrock's runtime **without PyO3**, so it links into a program using any PyO3 version.
 
-`pyrock-lib.json` next to it lists each export (module, name, symbol, parameter and return
-types as JSON, effects), the source files, the pyrock version and the float semantics, and
-what was **not** exported with the reason: classes, generators, `*args`, functions that do
-I/O, functions the entry file never calls, and types that can't cross yet. Values cross by
-copy: numbers, `bool`, `str`, `None`, and lists, tuples and dicts of those. Exports must not
-run on two threads at once, so hold one lock (CPython's GIL, for example) around every call.
+It exposes, as `pub fn`s, each specialization of the exported modules' top-level functions and
+classes: constructors, methods, `@property` getters, and a getter and setter per attribute. A
+parameter with a literal or module-level default also gets a variant without it. Values cross by copy
+(numbers, `bool`, `str`, `None`, `T | None`, and lists, tuples and dicts of those); instances of
+exported classes cross as shared handles. Every loop polls a host check every 1024 iterations
+(`rt::set_interrupt_check`), so a host's deadline stops compiled loops too.
+
+Inference runs in hybrid mode, but only code that never reaches CPython is emitted: a function, or a
+whole module whose top-level code imports something from CPython, is left out and reported with the
+reason, and the rest still compiles. `pyrock-lib.json` (format 2) lists every export with its types
+as JSON and its effects, the classes with their members, the compiled modules and their files, the
+pyrock version and float semantics, and what was not exported and why. Exports must not run on two
+threads at once: hold one lock (CPython's GIL, for example) around every call.
 
 ## Imports: Python, Rust and C
 

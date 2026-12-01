@@ -20,6 +20,7 @@ pub(crate) use closure::literal_obj as closure_literal_obj;
 use pyrock_analysis::Plan;
 use pyrock_infer::{CallClass, Program, Slot, Spec, SpecKey};
 use pyrock_ir::*;
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 pub struct Emitted {
@@ -37,6 +38,9 @@ pub struct EmitOptions {
     /// `x ** 2` and `x ** 3` on floats as multiplication: faster, but not always the
     /// same last bit as CPython (which calls the C library's `pow`).
     pub fast_float: bool,
+    /// Poll the host's interrupt check in every loop (`rt::tick`), so a host's
+    /// deadline or cancellation stops a compiled loop (library builds).
+    pub interrupt_checks: bool,
 }
 
 pub fn emit(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[String]) -> Emitted {
@@ -44,7 +48,7 @@ pub fn emit(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[String]) -
 }
 
 pub fn emit_with(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[String], opts: EmitOptions) -> Emitted {
-    let (mut out, source_map) = emit_core(prog, plan, file_name, opts);
+    let (mut out, source_map) = emit_core(prog, plan, file_name, opts, None);
     let m = prog.module;
     writeln!(out, "\nfn main() {{").unwrap();
     if plan.uses_python {
@@ -63,21 +67,146 @@ pub fn emit_with(prog: &Program, plan: &Plan, file_name: &str, py_paths: &[Strin
     Emitted { main_rs: out, build_rs: build_rs(m, plan), source_map }
 }
 
-/// A function a library build exposes (`pyrock lib`): one per specialization.
+/// What a library build may contain: specializations that never reach CPython
+/// (directly or through calls) and use no Python object types, and the classes all of
+/// whose methods are such specializations.
+pub struct LibSet {
+    pub specs: BTreeSet<usize>,
+    pub bad_classes: BTreeSet<ClassId>,
+    bad_rust: Vec<String>,
+}
+
+impl LibSet {
+    fn ty_ok(&self, _prog: &Program, t: Ty) -> bool {
+        if t.mentions_obj() {
+            return false;
+        }
+        let name = t.py_name();
+        !self.bad_rust.iter().any(|r| name.contains(r.as_str()))
+    }
+
+    pub fn compute(prog: &Program, plan: &Plan) -> LibSet {
+        let m = prog.module;
+        let graph = pyrock_analysis::call_graph(prog);
+        let calls_python = |id: usize| plan.entries.iter().find(|e| e.spec_id == id).is_none_or(|e| e.effects.contains(&"calls_python"));
+        let mut set = LibSet { specs: BTreeSet::new(), bad_classes: BTreeSet::new(), bad_rust: Vec::new() };
+        let slot_ok = |set: &LibSet, sl: &Slot| match sl {
+            Slot::Known(t) => set.ty_ok(prog, *t),
+            Slot::Boxed(..) => false,
+            _ => true,
+        };
+        set.specs = prog.specs.iter().filter(|s| plan.is_reachable(s.id) && s.id != 0 && !calls_python(s.id)).map(|s| s.id).collect();
+        loop {
+            let before = (set.specs.len(), set.bad_classes.len());
+            for cd in &m.classes {
+                if set.bad_classes.contains(&cd.id) {
+                    continue;
+                }
+                let obj_field = class::fields(prog, cd.id).iter().any(|(_, t)| t.mentions_obj());
+                let bridged = prog.specs.iter().any(|s| plan.is_reachable(s.id) && m.funcs[s.key.func].class == Some(cd.id) && !set.specs.contains(&s.id));
+                if obj_field || bridged || cd.base.is_some() {
+                    set.bad_classes.insert(cd.id);
+                    set.bad_rust.push(cd.rust.clone());
+                }
+            }
+            let keep: BTreeSet<usize> = set
+                .specs
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let s = &prog.specs[id];
+                    s.key.args.iter().all(|t| set.ty_ok(prog, *t))
+                        && slot_ok(&set, &s.ret)
+                        && s.locals.values().all(|sl| slot_ok(&set, sl))
+                        && graph[id].iter().all(|c| set.specs.contains(c))
+                })
+                .collect();
+            set.specs = keep;
+            if (set.specs.len(), set.bad_classes.len()) == before {
+                return set;
+            }
+        }
+    }
+}
+
+/// An export's symbol without its `__nK` defaults-variant suffix.
+fn base_symbol(e: &Export) -> String {
+    if e.defaults.is_empty() {
+        return e.symbol.clone();
+    }
+    e.symbol.rsplit_once("__n").map(|(b, _)| b.to_string()).unwrap_or_else(|| e.symbol.clone())
+}
+
+/// What an export is, for the host's bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    Function,
+    /// `Class(...)`: a new instance, initialized by this `__init__` specialization.
+    Constructor,
+    Method,
+    /// `@property` getter (the instance is the only parameter).
+    Property,
+    /// Read / assign an instance attribute.
+    Getter,
+    Setter,
+}
+
+/// One `pub fn` of a library build (`pyrock lib`).
 #[derive(Clone, Debug)]
 pub struct Export {
-    /// Python module (unit name) and function name.
+    pub kind: ExportKind,
+    /// Python module (unit name).
     pub module: String,
+    /// Class (short name) for everything but functions.
+    pub class: Option<String>,
+    /// Function, method, property or attribute name (`__init__` for constructors).
     pub name: String,
     /// `pub fn` name in the generated crate.
     pub symbol: String,
+    /// Parameters as Python sees them (the instance included for methods).
     pub params: Vec<(String, Ty)>,
     pub ret: Ty,
-    pub spec_id: usize,
+    pub effects: Vec<&'static str>,
     pub line: u32,
+    /// Rust expressions for the trailing parameters this variant leaves out
+    /// (their defaults), so a call with fewer arguments stays native.
+    pub defaults: Vec<String>,
 }
 
-/// A top-level function of an exported module that the library does not expose, and why.
+/// A parameter default as a Rust expression of type `t`: literals and module
+/// globals (others: no variant without that argument).
+fn default_code(d: &Expr, t: Ty) -> Option<String> {
+    let code = match (&d.kind, t) {
+        (ExprKind::Int(v), Ty::Int) => format!("{v}_i64"),
+        (ExprKind::Int(v), Ty::Float) => format!("({v}_i64 as f64)"),
+        (ExprKind::Float(v), Ty::Float) => float_lit(*v),
+        (ExprKind::Bool(b), Ty::Bool) => b.to_string(),
+        (ExprKind::Str(v), Ty::Str) => format!("rt::Str::from({v:?})"),
+        (ExprKind::NoneLit, Ty::None) => "()".into(),
+        (ExprKind::NoneLit, t) if t.as_opt().is_some() => "None".into(),
+        (ExprKind::Global { unit, name }, _) => format!("rt::gget(&{}, {name:?})?", gname(*unit, name)),
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// `e`, plus one variant per trailing parameter with a usable default.
+/// `offset`: index in `f.params` of `e.params[0]` (1 for constructors).
+fn with_default_variants(out: &mut Vec<Export>, e: Export, f: &Function, offset: usize) {
+    let mut defaults: Vec<String> = Vec::new();
+    for j in (0..e.params.len()).rev() {
+        let Some(code) = f.sig.defaults.get(j + offset).cloned().flatten().and_then(|d| default_code(&d, e.params[j].1)) else { break };
+        defaults.insert(0, code);
+        let mut v = e.clone();
+        v.params.truncate(j);
+        v.symbol = format!("{}__n{j}", e.symbol);
+        v.defaults = defaults.clone();
+        out.push(v);
+    }
+    out.push(e);
+}
+
+/// Something in an exported module the library does not expose, and why.
 #[derive(Clone, Debug)]
 pub struct NotExported {
     pub module: String,
@@ -85,42 +214,152 @@ pub struct NotExported {
     pub reason: String,
 }
 
-/// A value that crosses the library boundary by copy: numbers, bool, str, None and
-/// lists, tuples and dicts of those. (Classes, closures and generators don't yet.)
+/// A value that crosses the library boundary: numbers, bool, str, None, lists,
+/// tuples and dicts of those (copied), and instances of exported classes (shared).
 pub fn boundary_ty(t: Ty) -> bool {
+    boundary_ty_with(t, &|_| false)
+}
+
+fn boundary_ty_with(t: Ty, class_ok: &dyn Fn(ClassId) -> bool) -> bool {
     match t {
         Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::None => true,
+        _ if t.union_members().is_none() && t.class_id().is_some_and(class_ok) => true,
         _ => match t.as_comp() {
-            Some(Comp::List(e) | Comp::TupleVar(e)) => e != Ty::None && boundary_ty(e),
-            Some(Comp::Tuple(items)) => !items.is_empty() && items.iter().all(|x| *x != Ty::None && boundary_ty(*x)),
-            Some(Comp::Dict(k, v)) => matches!(k, Ty::Int | Ty::Str | Ty::Bool | Ty::Float) && v != Ty::None && boundary_ty(v),
+            Some(Comp::List(e) | Comp::TupleVar(e)) => e != Ty::None && boundary_ty_with(e, class_ok),
+            Some(Comp::Tuple(items)) => !items.is_empty() && items.iter().all(|x| *x != Ty::None && boundary_ty_with(*x, class_ok)),
+            Some(Comp::Dict(k, v)) => matches!(k, Ty::Int | Ty::Str | Ty::Bool | Ty::Float) && v != Ty::None && boundary_ty_with(v, class_ok),
+            Some(Comp::Opt(e)) => e != Ty::None && boundary_ty_with(e, class_ok),
             _ => false,
         },
     }
 }
 
-/// Library output: the program without `main`, plus one `pub fn` per exportable
-/// specialization of the top-level functions in `export_units`. Each export runs its
-/// module's top-level code once (as an import would), then the specialization.
-/// Callers must not run two exports at once (the runtime's state is shared, as in
-/// a program); holding the GIL around every call satisfies that.
+/// Library output: the CPython-free part of the program without `main`, plus one
+/// `pub fn` per exportable specialization of the top-level functions and classes
+/// of `export_units` (constructors, methods, properties, attribute access). Each
+/// export runs its module's top-level code once (as an import would), then the
+/// specialization. Code that would call into CPython is left out and reported, so
+/// the crate needs no Python. Callers must not run two exports at once (the
+/// runtime's state is shared); holding the GIL around every call satisfies that.
 pub fn emit_lib(prog: &Program, plan: &Plan, file_name: &str, export_units: &[usize], opts: EmitOptions) -> (Emitted, Vec<Export>, Vec<NotExported>) {
     let m = prog.module;
-    let (mut out, source_map) = emit_core(prog, plan, file_name, opts);
+    let set = LibSet::compute(prog, plan);
     let effects = |id: usize| plan.entries.iter().find(|e| e.spec_id == id).map(|e| e.effects.clone()).unwrap_or_default();
-    let unit_init = |u: usize| {
-        prog.specs.iter().find(|s| plan.is_reachable(s.id) && m.funcs[s.key.func].is_module && m.funcs[s.key.func].unit == u).map(|s| s.mangled.clone())
+    let blocker = |id: usize| -> String {
+        let s = &prog.specs[id];
+        match plan.boundaries.iter().find(|b| b.span.unit as usize == m.funcs[s.key.func].unit && b.span.line >= m.funcs[s.key.func].span.line) {
+            Some(b) if effects(id).contains(&"calls_python") => format!("calls into CPython ({} line {}: {})", m.units[b.span.unit as usize].name, b.span.line, b.what),
+            _ if effects(id).contains(&"calls_python") => "calls into CPython (see `pyrock explain`)".into(),
+            _ => "uses a value pyrock keeps as a Python object (see `pyrock explain`)".into(),
+        }
     };
+    let unit_init = |u: usize| {
+        prog.specs.iter().find(|s| plan.is_reachable(s.id) && m.funcs[s.key.func].is_module && m.funcs[s.key.func].unit == u).map(|s| s.id)
+    };
+    // Classes that cross: in an exported module, CPython-free, without a base class.
+    let exported_class = |c: ClassId| {
+        let cd = m.class(c);
+        export_units.contains(&cd.unit) && !set.bad_classes.contains(&c) && prog.instantiated.contains(&c) && unit_init(cd.unit).is_some_and(|i| set.specs.contains(&i))
+    };
+    let crosses = |t: Ty| boundary_ty_with(t, &exported_class);
     let mut exports = Vec::new();
     let mut skipped = Vec::new();
+    let short = |n: &str| n.rsplit('.').next().unwrap_or(n).to_string();
     for &u in export_units {
         let module = m.units[u].name.clone();
-        for cd in m.classes.iter().filter(|c| c.unit == u) {
-            let name = cd.name.rsplit('.').next().unwrap_or(&cd.name).to_string();
-            skipped.push(NotExported { module: module.clone(), name, reason: "classes don't cross the library boundary yet (functions taking and returning plain values do)".into() });
+        if !unit_init(u).is_some_and(|i| set.specs.contains(&i)) {
+            skipped.push(NotExported { module: module.clone(), name: "*".into(), reason: format!("the module's top-level code {}", unit_init(u).map(blocker).unwrap_or_else(|| "was not compiled".into())) });
+            continue;
         }
+        // Classes.
+        for cd in m.classes.iter().filter(|c| c.unit == u) {
+            let cname = short(&cd.name);
+            let ct = Ty::class(cd.id, &cd.rust);
+            if !exported_class(cd.id) {
+                let reason = if cd.base.is_some() {
+                    "classes with a base class don't cross the library boundary yet".to_string()
+                } else if !prog.instantiated.contains(&cd.id) {
+                    "never instantiated from the entry file, so nothing is known about it".to_string()
+                } else {
+                    let bad = prog.specs.iter().find(|s| plan.is_reachable(s.id) && m.funcs[s.key.func].class == Some(cd.id) && !set.specs.contains(&s.id));
+                    bad.map(|s| format!("method {}: {}", short(&m.funcs[s.key.func].name), blocker(s.id))).unwrap_or_else(|| "an attribute holds a Python object".into())
+                };
+                skipped.push(NotExported { module: module.clone(), name: cname, reason });
+                continue;
+            }
+            let line = cd.span.line;
+            let mut has_init = false;
+            for meth in &cd.methods {
+                let f = &m.funcs[meth.func];
+                let specs: Vec<&Spec> = prog.specs.iter().filter(|s| s.key.func == meth.func && plan.is_reachable(s.id) && s.key.args.first() == Some(&ct)).collect();
+                let label = format!("{cname}.{}", meth.name);
+                let kind = match (meth.kind, meth.name.as_str()) {
+                    (MethodKind::Instance, "__init__") => ExportKind::Constructor,
+                    (MethodKind::Instance, n) if n.starts_with("__") && n.ends_with("__") => {
+                        skipped.push(NotExported { module: module.clone(), name: label, reason: "special methods other than __init__ stay Python".into() });
+                        continue;
+                    }
+                    (MethodKind::Instance, _) => ExportKind::Method,
+                    (MethodKind::Property, _) => ExportKind::Property,
+                    _ => {
+                        skipped.push(NotExported { module: module.clone(), name: label, reason: "static methods, class methods and property setters stay Python".into() });
+                        continue;
+                    }
+                };
+                if f.is_async || f.is_generator || f.sig.vararg.is_some() || f.sig.kwarg.is_some() {
+                    skipped.push(NotExported { module: module.clone(), name: label, reason: "generators, async methods and *args/**kwargs stay Python".into() });
+                    continue;
+                }
+                for sp in specs {
+                    let ret = if kind == ExportKind::Constructor { ct } else { ret_ty(sp) };
+                    if let Some(bad) = sp.key.args.iter().chain([&ret]).find(|t| !crosses(**t)) {
+                        skipped.push(NotExported { module: module.clone(), name: label.clone(), reason: format!("{}: type `{}` can't cross the library boundary yet", sp.mangled, bad.py_name()) });
+                        continue;
+                    }
+                    if effects(sp.id).contains(&"io") {
+                        skipped.push(NotExported { module: module.clone(), name: label.clone(), reason: format!("{}: does I/O, which must stay in Python", sp.mangled) });
+                        continue;
+                    }
+                    has_init |= kind == ExportKind::Constructor;
+                    let mut params: Vec<(String, Ty)> = f.params.iter().cloned().zip(sp.key.args.iter().copied()).collect();
+                    if kind == ExportKind::Constructor {
+                        params.remove(0);
+                    }
+                    let offset = usize::from(kind == ExportKind::Constructor);
+                    let e = Export {
+                        kind,
+                        module: module.clone(),
+                        class: Some(cname.clone()),
+                        name: meth.name.clone(),
+                        symbol: format!("export_{}{}", if kind == ExportKind::Constructor { "new_" } else { "" }, sp.mangled),
+                        params,
+                        ret,
+                        effects: effects(sp.id),
+                        line: f.span.line,
+                        defaults: vec![],
+                    };
+                    with_default_variants(&mut exports, e, f, offset);
+                }
+            }
+            if !has_init && cd.methods.iter().all(|x| x.name != "__init__") {
+                exports.push(Export { kind: ExportKind::Constructor, module: module.clone(), class: Some(cname.clone()), name: "__init__".into(), symbol: format!("export_new_{}", cd.rust), params: vec![], ret: ct, effects: vec![], line, defaults: vec![] });
+            }
+            for (fname, ft) in class::fields(prog, cd.id) {
+                if !crosses(ft) {
+                    skipped.push(NotExported { module: module.clone(), name: format!("{cname}.{fname}"), reason: format!("attribute type `{}` can't cross yet", ft.py_name()) });
+                    continue;
+                }
+                for (kind, sym, params, ret) in [
+                    (ExportKind::Getter, format!("export_get_{}__{fname}", cd.rust), vec![("self".to_string(), ct)], ft),
+                    (ExportKind::Setter, format!("export_set_{}__{fname}", cd.rust), vec![("self".to_string(), ct), ("value".to_string(), ft)], Ty::None),
+                ] {
+                    exports.push(Export { kind, module: module.clone(), class: Some(cname.clone()), name: fname.clone(), symbol: sym, params, ret, effects: vec![], line, defaults: vec![] });
+                }
+            }
+        }
+        // Top-level functions.
         for f in m.funcs.iter().filter(|f| f.unit == u && !f.is_module && f.class.is_none() && f.parent.is_none()) {
-            let name = f.name.rsplit('.').next().unwrap_or(&f.name).to_string();
+            let name = short(&f.name);
             let mut skip = |reason: String| skipped.push(NotExported { module: module.clone(), name: name.clone(), reason });
             if f.is_async || f.is_generator {
                 skip("generators and async functions don't cross the library boundary yet".into());
@@ -136,9 +375,12 @@ pub fn emit_lib(prog: &Program, plan: &Plan, file_name: &str, export_units: &[us
                 continue;
             }
             for sp in specs {
+                if !set.specs.contains(&sp.id) {
+                    skip(format!("{}: {}", sp.mangled, blocker(sp.id)));
+                    continue;
+                }
                 let ret = ret_ty(sp);
-                let types: Vec<Ty> = sp.key.args.clone();
-                if let Some(bad) = types.iter().chain([&ret]).find(|t| !boundary_ty(**t)) {
+                if let Some(bad) = sp.key.args.iter().chain([&ret]).find(|t| !crosses(**t)) {
                     skip(format!("{}: type `{}` can't cross the library boundary yet", sp.mangled, bad.py_name()));
                     continue;
                 }
@@ -146,18 +388,24 @@ pub fn emit_lib(prog: &Program, plan: &Plan, file_name: &str, export_units: &[us
                     skip(format!("{}: does I/O (print, input, files), which must stay in Python", sp.mangled));
                     continue;
                 }
-                exports.push(Export {
+                let e = Export {
+                    kind: ExportKind::Function,
                     module: module.clone(),
+                    class: None,
                     name: name.clone(),
                     symbol: format!("export_{}", sp.mangled),
-                    params: f.params.iter().cloned().zip(types).collect(),
+                    params: f.params.iter().cloned().zip(sp.key.args.iter().copied()).collect(),
                     ret,
-                    spec_id: sp.id,
+                    effects: effects(sp.id),
                     line: f.span.line,
-                });
+                    defaults: vec![],
+                };
+                with_default_variants(&mut exports, e, f, 0);
             }
         }
     }
+
+    let (mut out, source_map) = emit_core(prog, plan, file_name, opts, Some(&set));
     writeln!(out, "\n// ---- library interface (pyrock lib) ----\n").unwrap();
     writeln!(out, "pub use pyrock_runtime;\n").unwrap();
     let excs = exception_pairs(m);
@@ -167,19 +415,55 @@ pub fn emit_lib(prog: &Program, plan: &Plan, file_name: &str, export_units: &[us
         writeln!(out, "        rt::exc::register(&[{}]);", excs.join(", ")).unwrap();
     }
     writeln!(out, "    }});\n}}").unwrap();
+    let unit_of = |module: &str| m.units.iter().position(|x| x.name == module).unwrap();
     for e in &exports {
-        let sp = &prog.specs[e.spec_id];
-        let unit = m.funcs[sp.key.func].unit;
+        let init = unit_init(unit_of(&e.module)).map(|i| prog.specs[i].mangled.clone());
         let params: Vec<String> = e.params.iter().enumerate().map(|(i, (_, t))| format!("a{i}: {}", t.rust())).collect();
-        let args: Vec<String> = (0..e.params.len()).map(|i| format!("a{i}")).collect();
+        let args: Vec<String> = (0..e.params.len() + e.defaults.len()).map(|i| format!("a{i}")).collect();
         let shown: Vec<String> = e.params.iter().map(|(n, t)| format!("{n}: {}", t.py_name())).collect();
-        writeln!(out, "\n/// `{}.{}({}) -> {}` ({}.py line {})", e.module, e.name, shown.join(", "), e.ret.py_name(), e.module, e.line).unwrap();
-        writeln!(out, "pub fn {}({}) -> PyResult<{}> {{", e.symbol, params.join(", "), e.ret.rust()).unwrap();
-        writeln!(out, "    __pyrock_setup();").unwrap();
-        if let Some(init) = unit_init(unit) {
+        let what = match &e.class {
+            Some(c) => format!("{}.{c}.{}", e.module, e.name),
+            None => format!("{}.{}", e.module, e.name),
+        };
+        writeln!(out, "\n/// {:?} `{what}({})` -> `{}` ({}.py line {})", e.kind, shown.join(", "), e.ret.py_name(), e.module, e.line).unwrap();
+        writeln!(out, "pub fn {}({}) -> PyResult<{}> {{\n    __pyrock_setup();", e.symbol, params.join(", "), e.ret.rust()).unwrap();
+        if let Some(init) = &init {
             writeln!(out, "    {init}()?;").unwrap();
         }
-        writeln!(out, "    {}({})\n}}", sp.mangled, args.join(", ")).unwrap();
+        for (i, d) in e.defaults.iter().enumerate() {
+            writeln!(out, "    let a{} = {d};", e.params.len() + i).unwrap();
+        }
+        match e.kind {
+            ExportKind::Function | ExportKind::Method | ExportKind::Property => {
+                let sp = base_symbol(e).trim_start_matches("export_").to_string();
+                writeln!(out, "    {sp}({})\n}}", args.join(", ")).unwrap();
+            }
+            ExportKind::Constructor => {
+                let r = e.ret.rust();
+                let base = base_symbol(e);
+                match base.strip_prefix("export_new_").filter(|s| *s != r) {
+                    Some(init_spec) => {
+                        let mut a = vec!["__o.clone()".to_string()];
+                        a.extend(args.iter().cloned());
+                        writeln!(out, "    let __o = {r}::new();\n    {init_spec}({})?;\n    Ok(__o)\n}}", a.join(", ")).unwrap();
+                    }
+                    None => writeln!(out, "    Ok({r}::new())\n}}").unwrap(),
+                }
+            }
+            ExportKind::Getter => {
+                let c = e.class.as_deref().unwrap_or("");
+                writeln!(
+                    out,
+                    "    a0.0.borrow().{}.clone().ok_or_else(|| rt::Exc::new(\"AttributeError\", {:?}))\n}}",
+                    class::field_ident(&e.name),
+                    format!("'{c}' object has no attribute '{}'", e.name)
+                )
+                .unwrap();
+            }
+            ExportKind::Setter => {
+                writeln!(out, "    a0.0.borrow_mut().{} = Some(a1);\n    Ok(())\n}}", class::field_ident(&e.name)).unwrap();
+            }
+        }
     }
     (Emitted { main_rs: out, build_rs: build_rs(m, plan), source_map }, exports, skipped)
 }
@@ -216,7 +500,9 @@ fn build_rs(m: &Module, plan: &Plan) -> Option<String> {
 
 /// Everything but the entry point: declarations, every reachable specialization
 /// (and the entry module's body as `module_body`), records.
-fn emit_core(prog: &Program, plan: &Plan, file_name: &str, opts: EmitOptions) -> (String, Vec<(String, Span)>) {
+/// `lib`: for library output, the specializations and classes to emit (CPython-free
+/// code only; no `main`, no CPython slots). None: the whole program.
+fn emit_core(prog: &Program, plan: &Plan, file_name: &str, opts: EmitOptions, lib: Option<&LibSet>) -> (String, Vec<(String, Span)>) {
     let m = prog.module;
     let mut out = String::new();
     let mut source_map = Vec::new();
@@ -230,7 +516,7 @@ fn emit_core(prog: &Program, plan: &Plan, file_name: &str, opts: EmitOptions) ->
     ext::emit_decls(m, &plan.externs_used, &mut out);
 
     // CPython import slots and once-flags for natively compiled modules.
-    if !m.slots.is_empty() && plan.uses_python {
+    if !m.slots.is_empty() && plan.uses_python && lib.is_none() {
         out.push('\n');
         for (i, s) in m.slots.iter().enumerate() {
             writeln!(out, "static SLOT_{i}_{}: rt::py::Slot = rt::py::Slot::new({:?});", ident(&s.binding), s.binding).unwrap();
@@ -240,16 +526,22 @@ fn emit_core(prog: &Program, plan: &Plan, file_name: &str, opts: EmitOptions) ->
     let mut first = true;
     for (u, name) in &m.globals {
         let Some(t) = prog.globals.get(&(*u, name.clone())).and_then(|s| s.known()) else { continue };
+        if lib.is_some_and(|l| !l.ty_ok(prog, t)) {
+            continue;
+        }
         if first {
             out.push('\n');
             first = false;
         }
         writeln!(out, "static {}: rt::Global<{}> = rt::Global::new(None);", gname(*u, name), t.rust()).unwrap();
     }
-    class::emit_classes(prog, plan, &mut out);
+    class::emit_classes(prog, plan, &mut out, &|c| lib.is_none_or(|l| !l.bad_classes.contains(&c)), plan.uses_python && lib.is_none());
     class::emit_unions(prog, &mut out);
-    closure::emit_boxers(prog, &mut out);
-    for s in prog.specs.iter().filter(|s| plan.is_reachable(s.id)) {
+    if lib.is_none() {
+        closure::emit_boxers(prog, &mut out);
+    }
+    let emitted = |id: usize| plan.is_reachable(id) && lib.is_none_or(|l| l.specs.contains(&id));
+    for s in prog.specs.iter().filter(|s| emitted(s.id)) {
         let f = &m.funcs[s.key.func];
         if f.is_module && f.unit != 0 {
             writeln!(out, "static INIT_{}: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);", m.units[f.unit].name.replace('.', "_")).unwrap();
@@ -257,20 +549,22 @@ fn emit_core(prog: &Program, plan: &Plan, file_name: &str, opts: EmitOptions) ->
     }
 
     let mut items: Vec<String> = Vec::new();
-    for s in prog.specs.iter().skip(1).filter(|s| plan.is_reachable(s.id)) {
+    for s in prog.specs.iter().skip(1).filter(|s| emitted(s.id)) {
         out.push('\n');
         let f = &m.funcs[s.key.func];
         source_map.push((s.mangled.clone(), f.span));
         items.extend(FnEmitter::new(prog, plan, s, opts).emit(&mut out));
     }
-    let main = prog.main_spec();
-    out.push('\n');
-    source_map.push((main.mangled.clone(), Span::default()));
-    items.extend(FnEmitter::new(prog, plan, main, opts).emit(&mut out));
+    if lib.is_none() {
+        let main = prog.main_spec();
+        out.push('\n');
+        source_map.push((main.mangled.clone(), Span::default()));
+        items.extend(FnEmitter::new(prog, plan, main, opts).emit(&mut out));
+    }
     for it in items {
         writeln!(out, "\n{it}").unwrap();
     }
-    record::emit_records(prog, plan.uses_python, &mut out);
+    record::emit_records(prog, plan.uses_python && lib.is_none(), &mut out);
     (out, source_map)
 }
 
@@ -1107,6 +1401,9 @@ impl<'a, 'p> FnEmitter<'a, 'p> {
     }
 
     fn loop_body(&mut self, body: &[Stmt], depth: usize, out: &mut String) {
+        if self.opts.interrupt_checks {
+            writeln!(out, "{}rt::tick()?;", "    ".repeat(depth)).unwrap();
+        }
         self.loops.push(self.try_depth);
         self.block(body, depth, out);
         self.loops.pop();

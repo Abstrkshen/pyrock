@@ -11,7 +11,7 @@ use pyrock_infer::{Program, SpecKey};
 use pyrock_ir::*;
 use std::fmt::Write;
 
-fn field_ident(name: &str) -> String {
+pub(crate) fn field_ident(name: &str) -> String {
     format!("f_{}", name.trim_start_matches("r#"))
 }
 
@@ -32,10 +32,14 @@ fn spec_name(prog: &Program, plan: &Plan, func: FuncId, args: Vec<Ty>) -> Option
 }
 
 /// Struct definitions and trait impls for every class that is used.
-pub(crate) fn emit_classes(prog: &Program, plan: &Plan, out: &mut String) {
+/// `python`: also the impls that hand instances to CPython (not in library builds).
+pub(crate) fn emit_classes(prog: &Program, plan: &Plan, out: &mut String, keep: &dyn Fn(ClassId) -> bool, python: bool) {
     let m = prog.module;
     for cd in &m.classes {
         let c = cd.id;
+        if !keep(c) {
+            continue;
+        }
         let used = prog.instantiated.contains(&c) || prog.fields.keys().any(|(k, _)| *k == c);
         if !used {
             continue;
@@ -153,7 +157,7 @@ pub(crate) fn emit_classes(prog: &Program, plan: &Plan, out: &mut String) {
         };
         writeln!(out, "impl PartialEq for {r} {{\n    fn eq(&self, o: &Self) -> bool {{\n        rt::coll::PyEq::py_eq(self, o)\n    }}\n}}\nimpl Eq for {r} {{}}").unwrap();
         writeln!(out, "impl std::hash::Hash for {r} {{\n    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {{\n        {hash}\n    }}\n}}").unwrap();
-        if plan.uses_python {
+        if python {
             emit_native_object(prog, c, out);
         }
     }
