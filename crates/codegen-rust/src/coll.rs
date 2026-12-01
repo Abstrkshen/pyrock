@@ -920,6 +920,9 @@ impl FnEmitter<'_, '_> {
                         crate::as_int(&c, t)
                     }).collect();
                     match ints.len() {
+                        // A bound containing a block (`{ ... }`, e.g. an attribute read)
+                        // would be parsed as the loop body in a `for` header: parenthesize it.
+                        1 if ints[0].contains('{') => format!("0..({})", ints[0]),
                         1 => format!("0..{}", ints[0]),
                         2 => format!("{{ let __a = {}; let __b = {}; __a..__b }}", ints[0], ints[1]),
                         _ => format!("rt::int::range({}, {}, {})?", ints[0], ints[1], ints[2]),
