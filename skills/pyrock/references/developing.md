@@ -59,6 +59,17 @@ bash scripts/build_site.sh                             # site/: playground wasm 
 
 Review snapshot diffs before re-blessing. A changed golden is a behaviour change.
 
+* `PYROCK_TEST_STATIC_PYTHON=PREFIX/bin/python3` (an interpreter from
+  `scripts/build_static_python.sh`) enables the `static_python` and `standalone` tests; without
+  it they print "skipped" and pass.
+* The runtime's `python` feature is only compiled inside generated projects: a workspace
+  `cargo build` doesn't type-check `crates/runtime/src/py.rs`. Run a test that builds a hybrid
+  program (or `pyrock run` one) after editing it.
+
+**Never run `cargo fmt` / `cargo fmt --all` here.** The code base uses long lines on purpose and
+is not rustfmt-formatted; fmt rewrites tens of thousands of lines. Keep diffs in the existing
+style, and compare `cargo clippy --workspace` warning counts against `main` instead.
+
 ## Installing and maintainer shortcuts
 
 `cargo install --path crates/driver` installs `pyrock` into `~/.cargo/bin`; run it again
@@ -82,6 +93,8 @@ after changing the compiler. `commands.perch` holds the maintainer's
 | `PYROCK_TARGET_DIR` | Cargo target dir (default `$XDG_CACHE_HOME/pyrock/target` or `~/.cache/pyrock/target`) |
 | `PYROCK_RUNTIME` | Path to a runtime crate (default: the copy embedded in the binary by `crates/driver/build.rs`, extracted to `<cache>/pyrock/runtime/<content hash>/`) |
 | `UPDATE_SNAPSHOTS=1` | Re-bless test snapshots |
+| `PYROCK_TEST_STATIC_PYTHON` | Static interpreter for the `static_python` / `standalone` tests |
+| `PYO3_ENVIRONMENT_SIGNATURE` | Set by `pyrock` for Cargo (the interpreter's identity), so PyO3 relinks when the interpreter changes |
 
 ## Where the project stands
 
