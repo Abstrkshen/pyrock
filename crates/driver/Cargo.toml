@@ -10,6 +10,8 @@ path = "src/main.rs"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# pyrock.toml (project defaults for the command line)
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 pyrock-frontend.workspace = true
 pyrock-ir.workspace = true
 pyrock-infer.workspace = true

@@ -133,18 +133,39 @@ pub fn lookup(out: &Path, s: &Settings) -> Option<PathBuf> {
     if m.len() != st.exe_len || mtime_ns(&m) != st.exe_mtime_ns {
         return None;
     }
+    unchanged(&st).then_some(exe)
+}
+
+/// Every recorded input and directory listing is as it was.
+fn unchanged(st: &Stamp) -> bool {
     for i in &st.inputs {
         // Size first: a changed length needs no read.
-        if std::fs::metadata(&i.path).ok()?.len() != i.len || input(Path::new(&i.path)).as_ref() != Some(i) {
-            return None;
+        let same_len = std::fs::metadata(&i.path).map(|m| m.len() == i.len).unwrap_or(false);
+        if !same_len || input(Path::new(&i.path)).as_ref() != Some(i) {
+            return false;
         }
     }
-    for d in &st.dirs {
-        if dir(Path::new(&d.path)).as_ref() != Some(d) {
-            return None;
-        }
-    }
-    Some(exe)
+    st.dirs.iter().all(|d| dir(Path::new(&d.path)).as_ref() == Some(d))
+}
+
+const PYTHON_STAMP: &str = "pyrock-cache-python.json";
+
+fn python_key(s: &Settings, key: &str) -> String {
+    format!("{:016x}", fnv(format!("{} {key}", settings_key(s)).as_bytes()))
+}
+
+/// `--compile auto` decided to run the program in the interpreter (stamp
+/// `pyrock-cache-python.json`), and nothing that decision depends on has changed.
+pub fn lookup_python(out: &Path, s: &Settings, key: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(out.join(PYTHON_STAMP)) else { return false };
+    let Ok(st) = serde_json::from_str::<Stamp>(&text) else { return false };
+    st.format == FORMAT && st.settings == python_key(s, key) && unchanged(&st)
+}
+
+/// Record a decision to run the program in the interpreter. A later build doesn't need to
+/// remove it: once the program or the settings change, its inputs or key no longer match.
+pub fn store_python(out: &Path, s: &Settings, key: &str, sources: &[PathBuf]) {
+    let _ = try_store_stamp(&out.join(PYTHON_STAMP), python_key(s, key), sources, None);
 }
 
 /// Record what `exe` was built from. `sources` are the compiled and linked files.
@@ -154,6 +175,10 @@ pub fn store(out: &Path, s: &Settings, sources: &[PathBuf], exe: &Path) {
 }
 
 fn try_store(out: &Path, s: &Settings, sources: &[PathBuf], exe: &Path) -> Option<()> {
+    try_store_stamp(&stamp_path(out, s.release), settings_key(s), sources, Some(exe))
+}
+
+fn try_store_stamp(path: &Path, settings: String, sources: &[PathBuf], exe: Option<&Path>) -> Option<()> {
     let mut inputs = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
     for p in sources {
@@ -164,21 +189,22 @@ fn try_store(out: &Path, s: &Settings, sources: &[PathBuf], exe: &Path) -> Optio
             dirs.push(d);
         }
     }
-    let exe = exe.canonicalize().ok()?;
-    let m = std::fs::metadata(&exe).ok()?;
-    let st = Stamp {
-        format: FORMAT,
-        settings: settings_key(s),
-        inputs,
-        dirs: dirs.iter().map(|d| dir(d)).collect::<Option<Vec<_>>>()?,
-        exe: exe.display().to_string(),
-        exe_len: m.len(),
-        exe_mtime_ns: mtime_ns(&m),
+    let (exe, exe_len, exe_mtime_ns) = match exe {
+        Some(exe) => {
+            let exe = exe.canonicalize().ok()?;
+            let m = std::fs::metadata(&exe).ok()?;
+            (exe.display().to_string(), m.len(), mtime_ns(&m))
+        }
+        // A decision to run in the interpreter: no executable.
+        None => (String::new(), 0, 0),
     };
-    let path = stamp_path(out, s.release);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let st = Stamp { format: FORMAT, settings, inputs, dirs: dirs.iter().map(|d| dir(d)).collect::<Option<Vec<_>>>()?, exe, exe_len, exe_mtime_ns };
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_string_pretty(&st).ok()?).ok()?;
-    std::fs::rename(&tmp, &path).ok()
+    std::fs::rename(&tmp, path).ok()
 }
 
 /// Background builds: at most one per output directory at a time.

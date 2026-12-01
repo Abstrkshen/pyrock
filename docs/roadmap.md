@@ -1251,3 +1251,62 @@ From `.ignore/gaps/TO-PYROCK-DEV.md`, written while making the first video.
   frames (the system is chaotic, and WebAssembly's `sin`/`cos` round differently from
   glibc's); in the browser it matches Pyodide, whose math library is the same musl code.
 
+
+### Relative imports of fallback modules, a faster bridge, shared buffers (2026-12-01)
+
+* A relative import of a module that falls back to CPython (`from .base import Shape`,
+  `from . import util`, `from ..x import y`) used to be P100 and made every importer fall
+  back with it, so one blocker took a whole package into CPython (Python-Markdown: all of
+  it). In hybrid mode it now imports the module through CPython under its absolute name and
+  the rest of the package stays native. A unit that failed is remembered, so a second
+  importer no longer finds it registered and treats it as native.
+* A module whose errors come from inference (P301/P303 inside it) is now forced to CPython
+  too: `run_forced` compiles the program again with those modules left to CPython, until no
+  imported module has errors. Errors in the entry file still fail the program.
+* Result for Python-Markdown (30 conversions of a 46 KB document): output identical, but
+  0.80x of CPython, not a speedup. The package compiles one module natively (`__init__`);
+  the work stays in CPython. Of the 25% it loses, almost all is the linked `libpython3.12.so`
+  (Debian's `python3` links the PGO/LTO static one: 46 ms vs 34 ms per conversion for the
+  same Python code). Debian's static `libpython3.12.a` isn't linkable on its own (the hashlib
+  and expat objects are missing), so this stays open.
+* Bridge cost, measured with a loop of `t += operator.add(i, 1)` (CPython 76 ns per
+  iteration): 1,405 ns before, 259 ns after. `binop` sent every in-place operator and `pow`
+  through `import operator` plus a Python-level call (about 1,000 ns); they use
+  `PyNumber_*` now. Attribute names are interned once per call site (`getattr` 166 -> 44 ns)
+  and calls use vectorcall without building an argument tuple (173 -> 124 ns).
+* Shared memory for buffers: a `&[T]` / `&mut [T]` argument (or pointer + length) of a plain
+  number type, given an `array.array`, numpy array, `bytearray`, `bytes` or `memoryview`,
+  borrows the object's memory instead of copying it in and writing it back (see
+  `imports.md`). Five scale-and-sum calls over a million doubles: 1.7 s -> 0.15 s.
+* `golden`'s `math_dist_points` snapshot was flaky: comprehension target temporaries were
+  numbered in `HashSet` order. Sorted now.
+* Lists passed to CPython: a native list is still copied (a callee gets a real `list`, which
+  `json`, `isinstance` and C fast paths need), but the copy is built in place with one attach
+  and no intermediate vectors, and the last copy of each list is kept. Passing the same list
+  again reuses it when the native items are unchanged, nothing else holds the Python list
+  (refcount 1: the callee kept no reference) and it still holds the same item objects (the
+  callee didn't change it), so it can't be told from a new copy. Only lists of int, float,
+  bool and str (immutable items) are cached. `statistics.fmean(xs)` on an unchanged
+  1000-float list: about 51 us per call before, 10 us now (CPython about 6.5 us).
+* `o.m(args)` on a Python object is one `PyObject_VectorcallMethod` call, with no bound
+  method per call, when the arguments are locals or constants (Python looks `m` up before
+  evaluating arguments, so other arguments keep the old order). Calls without keyword
+  arguments pass a stack array. Measured per operation (CPython in brackets): `d.get("a")`
+  240 -> 106 ns (51), `lst.append(i)` + `lst.pop()` 360 -> 175 ns (81), `s.upper()` + `len`
+  195 -> 104 ns (74).
+* A binary built with `--python X` now loads X's own `libpython` (rpath to its `LIBDIR` when
+  that isn't a system folder). Before, a uv or python-build-standalone build loaded the
+  system's `libpython3.12.so` at run time: another build, possibly another patch release.
+  With uv's PGO/LTO CPython 3.12.13 on both sides, Python-Markdown runs at 0.93x CPython
+  (0.79x with Debian's library), and `fmean` over a native list at 0.83x.
+* `pyrock.toml` (nearest one up from the program; flags win; unknown keys are errors) sets
+  `python`, `mode`, `fast-float`, `release` and `[run] compile` / `min-native-share`.
+  `compile = "auto"` (or `--compile auto`) runs a program in the interpreter when less than
+  `min-native-share` of its functions compile natively, so code that mostly calls into
+  CPython is never slower than CPython. The decision is cached in
+  `.pyrock/<name>/pyrock-cache-python.json` with the same inputs as a build. Python-Markdown:
+  the first run spends about 1 s analysing, later runs start in 1.10 s against 1.02 s for
+  `python3` directly.
+* Still slower than CPython per bridged operation: a generic C-API `getattr` is about 44 ns
+  against a few ns for CPython's specialized, cached attribute load. Closing that needs
+  per-site inline caches.

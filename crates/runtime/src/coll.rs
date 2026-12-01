@@ -288,6 +288,16 @@ impl<T> List<T> {
         Rc::ptr_eq(&self.0, &o.0)
     }
 
+    /// The items, borrowed for the duration of `f` (no copy).
+    pub fn with_items<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
+        f(&self.0.borrow())
+    }
+
+    /// The list's identity (its storage address), stable while it lives.
+    pub fn addr(&self) -> usize {
+        Rc::as_ptr(&self.0) as *const u8 as usize
+    }
+
     pub fn append(&self, v: T) {
         self.0.borrow_mut().push(v);
     }

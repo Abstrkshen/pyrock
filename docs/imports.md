@@ -112,7 +112,17 @@ import app.services.rules as rules
 * Names a module imported are importable from it (`from .compat import urlparse`, where
   `compat` did `from urllib.parse import urlparse`), and callable as `compat.urlparse(...)`.
 * A package module that can't be compiled is imported through CPython (P220), as for a
-  single `.py` file.
+  single `.py` file. Modules that import it with a relative import (`from .base import Shape`,
+  `from . import base`, `from ..base import Shape`) import it through CPython too, under its
+  absolute name (`pkg.base`), as CPython resolves it, and the rest of the package stays native.
+  That needs the package's folder on `sys.path`, which a pyrock program has (its source folder).
+  The package's `__init__.py` then also runs once in CPython when it is native itself, so keep
+  state a CPython-run module reads in the module that owns it. `--mode native-only` still reports
+  P100 for such an import.
+* A module whose code the type inference rejects (a P301/P303 error inside it, not a
+  construct the frontend can't read) falls back the same way in hybrid mode: pyrock compiles
+  the program again with that module left to CPython, until no imported module has errors.
+  Errors in the entry file still fail the program.
 
 **Fallback.** If an imported `.py` uses something pyrock can't compile, such as a class with
 a metaclass or a CPython base class, hybrid mode imports that file through CPython instead and
@@ -159,13 +169,26 @@ vecmath.checked_div(1, 0)                # RuntimeError: division by zero in Rus
 | `()` | `None` |
 | `Result<T, E>` (return only) | `T`. `Err(e)` raises `RuntimeError(str(e))`. `E` must implement `Display` |
 | `Vec<T>`, `&[T]`, `&Vec<T>` | any iterable of `T` (list, tuple, `array.array`, numpy array, ...); a returned `Vec<T>` is a `list` |
-| `&mut [T]`, `&mut Vec<T>` | a list or other mutable sequence; changes are written back after the call |
+| `&mut [T]`, `&mut Vec<T>` | a list or other mutable sequence; changes are written back after the call (a buffer, below, is changed in place) |
 | `Vec<u8>`, `&[u8]` | `bytes`, `bytearray` or a list of ints; a returned `Vec<u8>` is `bytes` |
 | `Option<T>` | `T` or `None` |
 | `(A, B, ...)` | `tuple` |
 | `HashMap<K, V>`, `BTreeMap<K, V>` | `dict` |
 | `impl Fn(A) -> R`, `&dyn Fn(A) -> R` | a function, lambda or closure, compiled natively for those argument types; an exception inside it propagates out of the call |
 | `pub struct S` (`#[derive(Clone)]`) | a handle: `S.new(...)` (an `impl` fn `new`), `pub` fields as attributes, `&self`/`&mut self` methods as methods |
+
+**Shared memory.** A `&[T]` or `&mut [T]` argument (and a C pointer + length pair) of a plain
+number type (`f64`, `f32`, `i8`…`i64`, `u8`…`u64`, `isize`, `usize`), and a `&[u8]` or `Vec<u8>`,
+that receives an object exporting the buffer protocol (`array.array`, a numpy array,
+`bytearray`, `bytes`, `memoryview`) with a matching element format and C-contiguous memory,
+works on that object's own memory: no element-by-element copy in, no write-back out, and a
+change is visible to every other reference at once, as with a C extension. This took a
+million-element `array('d')` round trip from about 160 ns per element to memory speed (a
+benchmark of five scale and sum calls over one went from 1.7 s to 0.15 s). Anything else (a
+list, a tuple, a non-contiguous view, an `array('l')` where `&[i32]` is expected, an
+`&mut Vec<T>` that may be resized) is copied as before, and a read-only buffer passed to a
+`&mut` parameter fails as before. numpy arrays take the same path; the tests here run without
+numpy installed, so only `array.array`, `bytearray` and `memoryview` are covered.
 
 ```rust
 // geo.rs

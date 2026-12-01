@@ -12,7 +12,8 @@ use crate::exc::{Exc, PyResult};
 use crate::Str;
 use pyo3::basic::CompareOp;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use std::cell::RefCell;
 use std::sync::Mutex;
 
 /// An owned reference to a CPython object.
@@ -324,12 +325,35 @@ pub fn len(o: &Obj) -> PyResult<i64> {
 
 // ---- object protocol ----
 
-pub fn getattr(o: &Obj, name: &str) -> PyResult<Obj> {
-    with(|py| o.bind(py).getattr(name).map(own))
+/// The Python string for an attribute name, interned once per call site: building a
+/// new `str` for every `getattr` costs more than the lookup (~100 ns of ~160). Names are
+/// the literals of the generated code, so (address, length) identifies one; a direct-mapped
+/// cache keeps the check to a few instructions.
+fn name_obj<'py>(py: Python<'py>, name: &'static str) -> Bound<'py, PyString> {
+    thread_local! {
+        static NAMES: RefCell<Vec<Option<(usize, usize, Py<PyString>)>>> = RefCell::new((0..128).map(|_| None).collect());
+    }
+    let (addr, len) = (name.as_ptr() as usize, name.len());
+    NAMES.with(|c| {
+        let mut c = c.borrow_mut();
+        let slot = &mut c[((addr >> 3) ^ (addr >> 10) ^ len) & 127];
+        match slot {
+            Some((a, l, s)) if *a == addr && *l == len => s.bind(py).clone(),
+            _ => {
+                let s = PyString::intern(py, name);
+                *slot = Some((addr, len, s.clone().unbind()));
+                s
+            }
+        }
+    })
 }
 
-pub fn setattr(o: &Obj, name: &str, v: Obj) -> PyResult<()> {
-    with(|py| o.bind(py).setattr(name, v.0))
+pub fn getattr(o: &Obj, name: &'static str) -> PyResult<Obj> {
+    with(|py| o.bind(py).getattr(name_obj(py, name)).map(own))
+}
+
+pub fn setattr(o: &Obj, name: &'static str, v: Obj) -> PyResult<()> {
+    with(|py| o.bind(py).setattr(name_obj(py, name), v.0))
 }
 
 pub fn getitem(o: &Obj, k: Obj) -> PyResult<Obj> {
@@ -341,8 +365,40 @@ pub fn setitem(o: &Obj, k: Obj, v: Obj) -> PyResult<()> {
 }
 
 /// `f(*args, **kwargs)`
+/// `f(*args)` with positional arguments only: vectorcall from a stack array (no argument
+/// vector or tuple allocated).
+pub fn call_fast<const N: usize>(f: &Obj, args: [Obj; N]) -> PyResult<Obj> {
+    if N > 8 {
+        return call(f, args.into_iter().collect(), vec![]);
+    }
+    with(|py| {
+        let mut ptrs = [std::ptr::null_mut(); 8];
+        for (p, a) in ptrs.iter_mut().zip(&args) {
+            *p = a.0.as_ptr();
+        }
+        // SAFETY: as in `call`.
+        let r = unsafe { pyo3::ffi::PyObject_Vectorcall(f.0.as_ptr(), ptrs.as_ptr(), N, std::ptr::null_mut()) };
+        // SAFETY: `r` is a new reference, or null (then the error is fetched).
+        unsafe { Bound::from_owned_ptr_or_err(py, r) }.map(own)
+    })
+}
+
 pub fn call(f: &Obj, args: Vec<Obj>, kwargs: Vec<(&str, Obj)>) -> PyResult<Obj> {
     with(|py| {
+        if kwargs.is_empty() && args.len() <= 8 {
+            // Vectorcall: the arguments go as a plain array, with no argument tuple built
+            // and taken apart again (about a third of a call's cost).
+            let mut ptrs = [std::ptr::null_mut(); 8];
+            for (p, a) in ptrs.iter_mut().zip(&args) {
+                *p = a.0.as_ptr();
+            }
+            // SAFETY: `f` and every argument are live references held by `f` and `args`
+            // for the whole call, the thread is attached, and the result is a new
+            // reference or null with the Python error set.
+            let r = unsafe { pyo3::ffi::PyObject_Vectorcall(f.0.as_ptr(), ptrs.as_ptr(), args.len(), std::ptr::null_mut()) };
+            // SAFETY: `r` is a new reference, or null (then the error is fetched).
+            return unsafe { Bound::from_owned_ptr_or_err(py, r) }.map(own);
+        }
         let args = PyTuple::new(py, args.into_iter().map(|a| a.0))?;
         if kwargs.is_empty() {
             return f.bind(py).call1(args).map(own);
@@ -352,6 +408,29 @@ pub fn call(f: &Obj, args: Vec<Obj>, kwargs: Vec<(&str, Obj)>) -> PyResult<Obj> 
             kw.set_item(k, v.0)?;
         }
         f.bind(py).call(args, Some(&kw)).map(own)
+    })
+}
+
+/// `o.name(*args)`: CPython's method call (`PyObject_VectorcallMethod`), which skips the
+/// bound method object `getattr` + call would build. Same lookup and same errors.
+pub fn call_method_fast<const N: usize>(o: &Obj, name: &'static str, args: [Obj; N]) -> PyResult<Obj> {
+    with(|py| {
+        if N > 8 {
+            let f = o.bind(py).getattr(name_obj(py, name))?;
+            return f.call1(PyTuple::new(py, args.into_iter().map(|a| a.0))?).map(own);
+        }
+        let mut ptrs = [std::ptr::null_mut(); 9];
+        ptrs[0] = o.0.as_ptr();
+        for (p, a) in ptrs[1..].iter_mut().zip(&args) {
+            *p = a.0.as_ptr();
+        }
+        let n = name_obj(py, name);
+        // SAFETY: the receiver, the name and every argument are live references held for the
+        // whole call; the thread is attached; the result is a new reference or null with the
+        // Python error set.
+        let r = unsafe { pyo3::ffi::PyObject_VectorcallMethod(n.as_ptr(), ptrs.as_ptr(), N + 1, std::ptr::null_mut()) };
+        // SAFETY: `r` is a new reference, or null (then the error is fetched).
+        unsafe { Bound::from_owned_ptr_or_err(py, r) }.map(own)
     })
 }
 
@@ -379,31 +458,70 @@ pub fn dict(items: Vec<(Obj, Obj)>) -> PyResult<Obj> {
 
 /// Binary operator by Python name: `add`, `sub`, `mul`, `truediv`,
 /// `floordiv`, `mod`, `pow`, `and_`, `or_`, `xor`, `lshift`, `rshift`,
-/// or an in-place variant (`iadd`, ...), via the `operator` module.
+/// `matmul` or an in-place variant (`iadd`, ...).
 pub fn binop(op: &str, a: Obj, b: Obj) -> PyResult<Obj> {
     with(|py| {
-        let (a, b) = (a.0.bind(py), b.0.bind(py));
-        match op {
-            "add" => a.add(b),
-            "sub" => a.sub(b),
-            "mul" => a.mul(b),
-            "truediv" => a.div(b),
-            "floordiv" => a.floor_div(b),
-            "mod" => a.rem(b),
-            "and_" => a.bitand(b),
-            "or_" => a.bitor(b),
-            "xor" => a.bitxor(b),
-            "lshift" => a.lshift(b),
-            "rshift" => a.rshift(b),
-            other => py.import("operator")?.getattr(other)?.call1((a, b)),
-        }
-        .map(own)
+        use pyo3::ffi;
+        let (pa, pb) = (a.0.as_ptr(), b.0.as_ptr());
+        // Each operator is the C API function that `operator.<op>` itself calls, without the
+        // import, attribute lookup and Python-level call of `operator.<op>(a, b)`: that cost
+        // about 1 us for `iadd`, six times the rest of a bridge call.
+        // SAFETY: `a` and `b` own live references and the thread is attached; each function
+        // returns a new reference, or null with the Python error set.
+        let r = unsafe {
+            match op {
+                "add" => ffi::PyNumber_Add(pa, pb),
+                "sub" => ffi::PyNumber_Subtract(pa, pb),
+                "mul" => ffi::PyNumber_Multiply(pa, pb),
+                "truediv" => ffi::PyNumber_TrueDivide(pa, pb),
+                "floordiv" => ffi::PyNumber_FloorDivide(pa, pb),
+                "mod" => ffi::PyNumber_Remainder(pa, pb),
+                "pow" => ffi::PyNumber_Power(pa, pb, ffi::Py_None()),
+                "and_" => ffi::PyNumber_And(pa, pb),
+                "or_" => ffi::PyNumber_Or(pa, pb),
+                "xor" => ffi::PyNumber_Xor(pa, pb),
+                "lshift" => ffi::PyNumber_Lshift(pa, pb),
+                "rshift" => ffi::PyNumber_Rshift(pa, pb),
+                "matmul" => ffi::PyNumber_MatrixMultiply(pa, pb),
+                "iadd" => ffi::PyNumber_InPlaceAdd(pa, pb),
+                "isub" => ffi::PyNumber_InPlaceSubtract(pa, pb),
+                "imul" => ffi::PyNumber_InPlaceMultiply(pa, pb),
+                "itruediv" => ffi::PyNumber_InPlaceTrueDivide(pa, pb),
+                "ifloordiv" => ffi::PyNumber_InPlaceFloorDivide(pa, pb),
+                "imod" => ffi::PyNumber_InPlaceRemainder(pa, pb),
+                "ipow" => ffi::PyNumber_InPlacePower(pa, pb, ffi::Py_None()),
+                "iand" => ffi::PyNumber_InPlaceAnd(pa, pb),
+                "ior" => ffi::PyNumber_InPlaceOr(pa, pb),
+                "ixor" => ffi::PyNumber_InPlaceXor(pa, pb),
+                "ilshift" => ffi::PyNumber_InPlaceLshift(pa, pb),
+                "irshift" => ffi::PyNumber_InPlaceRshift(pa, pb),
+                "imatmul" => ffi::PyNumber_InPlaceMatrixMultiply(pa, pb),
+                other => return py.import("operator")?.getattr(other)?.call1((a.0.bind(py), b.0.bind(py))).map(own),
+            }
+        };
+        // SAFETY: `r` is a new reference, or null (then the error is fetched).
+        unsafe { Bound::from_owned_ptr_or_err(py, r) }.map(own)
     })
 }
 
-/// Unary operator via the `operator` module (`neg`, `pos`, `invert`, `abs`).
+/// Unary operator (`neg`, `pos`, `invert`, `abs`) through the C API.
 pub fn unary(op: &str, a: Obj) -> PyResult<Obj> {
-    with(|py| py.import("operator")?.getattr(op)?.call1((a.0,)).map(own))
+    with(|py| {
+        use pyo3::ffi;
+        let pa = a.0.as_ptr();
+        // SAFETY: as in `binop`.
+        let r = unsafe {
+            match op {
+                "neg" => ffi::PyNumber_Negative(pa),
+                "pos" => ffi::PyNumber_Positive(pa),
+                "invert" => ffi::PyNumber_Invert(pa),
+                "abs" => ffi::PyNumber_Absolute(pa),
+                other => return py.import("operator")?.getattr(other)?.call1((a.0.bind(py),)).map(own),
+            }
+        };
+        // SAFETY: a new reference, or null with the error set.
+        unsafe { Bound::from_owned_ptr_or_err(py, r) }.map(own)
+    })
 }
 
 fn cmp_op(op: &str) -> CompareOp {
@@ -533,10 +651,19 @@ impl crate::Truthy for Obj {
     }
 }
 
-/// Native value -> Python object (copies for immutable values; mutable
-/// native collections never reach here: escape analysis keeps them boxed).
+/// Native value -> Python object (a copy: a native list becomes a new Python list).
 pub trait ToPy {
     fn to_py(&self) -> PyResult<Obj>;
+
+    /// For values whose Python object is immutable (int, float, bool, str): whether
+    /// `self` boxes to an equal object as `other`, so a cached Python list of them can be
+    /// reused (see `ToPy for List`). `None`: not cacheable.
+    fn cache_same(&self, _other: &Self) -> Option<bool>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 /// Box a native value as a Python object.
@@ -553,20 +680,32 @@ impl ToPy for i64 {
     fn to_py(&self) -> PyResult<Obj> {
         Ok(int(*self))
     }
+    fn cache_same(&self, other: &Self) -> Option<bool> {
+        Some(self == other)
+    }
 }
 impl ToPy for f64 {
     fn to_py(&self) -> PyResult<Obj> {
         Ok(float(*self))
+    }
+    fn cache_same(&self, other: &Self) -> Option<bool> {
+        Some(self.to_bits() == other.to_bits())
     }
 }
 impl ToPy for bool {
     fn to_py(&self) -> PyResult<Obj> {
         Ok(bool_(*self))
     }
+    fn cache_same(&self, other: &Self) -> Option<bool> {
+        Some(self == other)
+    }
 }
 impl ToPy for Str {
     fn to_py(&self) -> PyResult<Obj> {
         Ok(str_(self))
+    }
+    fn cache_same(&self, other: &Self) -> Option<bool> {
+        Some(self == other)
     }
 }
 impl ToPy for () {
@@ -591,13 +730,86 @@ impl ToPy for Exc {
 // ---- collections <-> Python (copies: escape analysis keeps shared
 // mutable containers that reach Python boxed from creation) ----
 
-impl<T: ToPy> ToPy for crate::List<T>
-where
-    T: Clone,
-{
+/// A new Python list of `items`, built in place (one attach, no intermediate vectors).
+fn build_list<T: ToPy>(py: Python<'_>, items: &[T]) -> PyResult<Py<PyAny>> {
+    use pyo3::ffi;
+    // SAFETY: PyList_New returns a new list of `len` NULL slots (or null with the error set);
+    // each slot is filled exactly once with a new reference, which PyList_SET_ITEM steals.
+    // If boxing an item fails, the partly filled list is dropped: NULL slots are allowed then.
+    unsafe {
+        let l = ffi::PyList_New(items.len() as ffi::Py_ssize_t);
+        let list: Bound<'_, PyAny> = Bound::from_owned_ptr_or_err(py, l).map_err(|e| to_exc(py, e))?;
+        for (i, v) in items.iter().enumerate() {
+            let o = v.to_py()?;
+            ffi::PyList_SET_ITEM(l, i as ffi::Py_ssize_t, o.0.into_ptr());
+        }
+        Ok(list.unbind())
+    }
+}
+
+/// The Python list a native list was last converted to, kept so that passing the same
+/// unchanged list to CPython again (a call in a loop) costs a comparison, not a copy.
+struct ListCacheEntry {
+    addr: usize,
+    /// The native items it was built from (a `Vec<T>`).
+    snapshot: Box<dyn std::any::Any>,
+    list: Py<PyAny>,
+    /// The item objects put into `list`.
+    items: Vec<usize>,
+}
+
+thread_local! {
+    static LIST_CACHE: RefCell<Vec<Option<ListCacheEntry>>> = RefCell::new((0..16).map(|_| None).collect());
+}
+
+impl<T: ToPy + Clone + 'static> ToPy for crate::List<T> {
+    /// A native list given to CPython is a copy. When the same list is converted again, the
+    /// previous copy is reused if it is indistinguishable from a new one: the native items are
+    /// unchanged, nothing but this cache holds the Python list (the callee kept no reference),
+    /// and it still holds the same item objects (the callee didn't change it). Items must be
+    /// immutable Python objects (int, float, bool, str), so equal objects are as good as new.
     fn to_py(&self) -> PyResult<Obj> {
-        let items: Vec<Obj> = self.to_vec().iter().map(|v| v.to_py()).collect::<PyResult<_>>()?;
-        list(items)
+        let addr = self.addr();
+        self.with_items(|items| {
+            with(|py| {
+                let cacheable = items.first().is_some_and(|v| v.cache_same(v).is_some());
+                if !cacheable {
+                    return build_list(py, items).map(Obj).map_err(to_pyerr);
+                }
+                let reused = LIST_CACHE.with(|c| {
+                    let c = c.borrow();
+                    let e = c[(addr >> 4) & 15].as_ref()?;
+                    if e.addr != addr || e.items.len() != items.len() {
+                        return None;
+                    }
+                    let snap = e.snapshot.downcast_ref::<Vec<T>>()?;
+                    if !snap.iter().zip(items).all(|(a, b)| a.cache_same(b) == Some(true)) {
+                        return None;
+                    }
+                    let p = e.list.as_ptr();
+                    // SAFETY: `p` is a live list owned by the cache; reading its refcount, size
+                    // and item pointers doesn't change it.
+                    let untouched = unsafe {
+                        pyo3::ffi::Py_REFCNT(p) == 1
+                            && pyo3::ffi::PyList_GET_SIZE(p) as usize == e.items.len()
+                            && e.items.iter().enumerate().all(|(i, &it)| pyo3::ffi::PyList_GET_ITEM(p, i as pyo3::ffi::Py_ssize_t) as usize == it)
+                    };
+                    untouched.then(|| Obj(e.list.clone_ref(py)))
+                });
+                if let Some(o) = reused {
+                    return Ok(o);
+                }
+                let list = build_list(py, items).map_err(to_pyerr)?;
+                let p = list.as_ptr();
+                // SAFETY: a list just built with `items.len()` slots, all filled.
+                let item_ptrs: Vec<usize> = (0..items.len()).map(|i| unsafe { pyo3::ffi::PyList_GET_ITEM(p, i as pyo3::ffi::Py_ssize_t) as usize }).collect();
+                let out = Obj(list.clone_ref(py));
+                LIST_CACHE.with(|c| {
+                    c.borrow_mut()[(addr >> 4) & 15] = Some(ListCacheEntry { addr, snapshot: Box::new(items.to_vec()), list, items: item_ptrs });
+                });
+                Ok(out)
+            })
+        })
     }
 }
 
@@ -1061,4 +1273,146 @@ fn call_special<'py>(b: &Bound<'py, PyAny>, name: &str, args: Vec<Bound<'py, PyA
 /// `o is None`
 pub fn is_none(o: &Obj) -> bool {
     Python::attach(|py| o.bind(py).is_none())
+}
+
+// ---- shared memory: Python buffers as native slices ----
+
+/// An element type a Python buffer can hold: the struct-module format codes it accepts.
+pub trait BufElem: Copy + 'static {
+    /// Whether a buffer with this format code and item size holds `Self`.
+    fn accepts(code: u8, itemsize: usize) -> bool;
+}
+
+macro_rules! buf_elem {
+    ($t:ty, $($code:literal)|+) => {
+        impl BufElem for $t {
+            fn accepts(code: u8, itemsize: usize) -> bool {
+                itemsize == std::mem::size_of::<$t>() && matches!(code, $($code)|+)
+            }
+        }
+    };
+}
+buf_elem!(f64, b'd');
+buf_elem!(f32, b'f');
+buf_elem!(i8, b'b');
+buf_elem!(u8, b'B');
+buf_elem!(i16, b'h');
+buf_elem!(u16, b'H');
+buf_elem!(i32, b'i' | b'l');
+buf_elem!(u32, b'I' | b'L');
+buf_elem!(i64, b'q' | b'l');
+buf_elem!(u64, b'Q' | b'L');
+buf_elem!(isize, b'q' | b'l');
+buf_elem!(usize, b'Q' | b'L');
+
+/// The memory of a Python object that exports the buffer protocol (`array.array`, numpy
+/// arrays, `bytes`, `bytearray`, `memoryview`), borrowed as a native slice without
+/// copying. Native code then reads and writes the object's own memory, as a C extension
+/// would: changes are visible to Python at once and nothing is written back.
+pub struct PyBuf<T: BufElem> {
+    view: Box<pyo3::ffi::Py_buffer>,
+    _t: std::marker::PhantomData<T>,
+}
+
+impl<T: BufElem> PyBuf<T> {
+    /// Borrow `o`'s buffer as `[T]`: `None` unless it exports one that is C-contiguous, has
+    /// a matching element format, is aligned for `T` and (with `writable`) can be written.
+    pub fn new(o: &Obj, writable: bool) -> Option<PyBuf<T>> {
+        use pyo3::ffi;
+        Python::attach(|_| {
+            let mut view: Box<ffi::Py_buffer> = Box::new(unsafe { std::mem::zeroed() });
+            let flags = ffi::PyBUF_FORMAT | ffi::PyBUF_C_CONTIGUOUS | if writable { ffi::PyBUF_WRITABLE } else { 0 };
+            // SAFETY: `o` is a live object and the thread is attached; on failure the view is
+            // left unset and the Python error is cleared (the caller falls back to copying).
+            if unsafe { ffi::PyObject_GetBuffer(o.0.as_ptr(), &mut *view, flags) } != 0 {
+                unsafe { ffi::PyErr_Clear() };
+                return None;
+            }
+            // SAFETY: a successful GetBuffer sets `format` (requested above) to a NUL-terminated string.
+            let code = unsafe {
+                let f = view.format;
+                if f.is_null() {
+                    b'B'
+                } else {
+                    // Native or little-endian, standard-size prefixes only.
+                    let mut p = f;
+                    while matches!(*p as u8, b'@' | b'=' | b'<') {
+                        p = p.add(1);
+                    }
+                    if *p.add(1) != 0 { 0 } else { *p as u8 }
+                }
+            };
+            let aligned = (view.buf as usize) % std::mem::align_of::<T>() == 0;
+            let sized = view.itemsize > 0 && view.len >= 0 && (view.len as usize) % (view.itemsize as usize) == 0;
+            if code == 0 || !aligned || !sized || !T::accepts(code, view.itemsize as usize) {
+                // SAFETY: the view was filled by the successful GetBuffer above.
+                unsafe { ffi::PyBuffer_Release(&mut *view) };
+                return None;
+            }
+            Some(PyBuf { view, _t: std::marker::PhantomData })
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.view.len as usize / self.view.itemsize as usize
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: `buf` holds `len()` aligned elements of `T` for as long as the view is held
+        // (checked in `new`); a buffer's owner can't resize it while exported.
+        unsafe { std::slice::from_raw_parts(self.view.buf as *const T, self.len()) }
+    }
+
+    /// Only for a buffer requested `writable`.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: as in `as_slice`; `new(.., writable = true)` got a writable view.
+        unsafe { std::slice::from_raw_parts_mut(self.view.buf as *mut T, self.len()) }
+    }
+}
+
+impl<T: BufElem> Drop for PyBuf<T> {
+    fn drop(&mut self) {
+        // SAFETY: the view came from a successful GetBuffer and is released once.
+        Python::attach(|_| unsafe { pyo3::ffi::PyBuffer_Release(&mut *self.view) });
+    }
+}
+
+/// A native function's slice argument built from a Python object: the object's own memory
+/// when it exports a matching buffer, else a copy (a list, a tuple, ...: the caller writes
+/// a mutated copy back).
+pub enum SliceArg<T: BufElem> {
+    Buf(PyBuf<T>),
+    Copy(Vec<T>),
+}
+
+impl<T: BufElem> SliceArg<T> {
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            SliceArg::Buf(b) => b.as_slice(),
+            SliceArg::Copy(v) => v,
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            SliceArg::Buf(b) => b.as_mut_slice(),
+            SliceArg::Copy(v) => v,
+        }
+    }
+
+    /// An owned vector (for a `Vec<T>` argument): a plain memory copy for a buffer.
+    pub fn into_vec(self) -> Vec<T> {
+        match self {
+            SliceArg::Buf(b) => b.as_slice().to_vec(),
+            SliceArg::Copy(v) => v,
+        }
+    }
+}
+
+/// `o` as a slice argument: its buffer when it has one that fits, else `copy()`.
+pub fn slice_arg<T: BufElem>(o: &Obj, writable: bool, copy: impl FnOnce() -> PyResult<Vec<T>>) -> PyResult<SliceArg<T>> {
+    match PyBuf::new(o, writable) {
+        Some(b) => Ok(SliceArg::Buf(b)),
+        None => copy().map(SliceArg::Copy),
+    }
 }

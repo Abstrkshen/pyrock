@@ -115,6 +115,16 @@ pub(crate) fn build_lines(x: &ExternModule, b: &mut String) {
 }
 
 /// A Rust value of boundary type `r` as a native value of type `r.ty()`.
+/// The Rust element type when `e` is a plain number a Python buffer can hold
+/// (`array.array`, numpy arrays, `bytes`: shared with native code instead of copied).
+fn buf_elem(e: &ExtTy) -> Option<String> {
+    match e {
+        ExtTy::F64 | ExtTy::F32 => Some(e.rust()),
+        ExtTy::Int(r) if matches!(r.as_str(), "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "isize" | "usize") => Some(r.clone()),
+        _ => None,
+    }
+}
+
 pub(crate) fn ext_out(code: &str, r: &ExtTy, n: &mut usize) -> String {
     *n += 1;
     let k = *n;
@@ -247,10 +257,19 @@ impl FnEmitter<'_, '_> {
                         ExtTy::SliceMut(el, _) | ExtTy::CArray(el, _, _) => el.clone(),
                         _ => unreachable!(),
                     };
-                    write!(pre, "let __l{i} = {c}; let mut __m{i} = {}; ", self.conv_in(&format!("__l{i}.clone()"), t, p)).unwrap();
+                    let shared = if t == Ty::Obj && !is_vec { buf_elem(&el) } else { None };
+                    if let Some(rty) = &shared {
+                        // A Python buffer (array.array, numpy array, bytearray): the native code
+                        // works on its memory; anything else is copied and written back.
+                        write!(pre, "let __l{i} = {c}; let mut __m{i} = rt::py::slice_arg::<{rty}>(&__l{i}, true, || Ok({}))?; ", self.conv_in(&format!("__l{i}.clone()"), t, p)).unwrap();
+                    } else {
+                        write!(pre, "let __l{i} = {c}; let mut __m{i} = {}; ", self.conv_in(&format!("__l{i}.clone()"), t, p)).unwrap();
+                    }
                     match p {
                         ExtTy::SliceMut(..) if is_vec => conv.push(format!("&mut __m{i}")),
+                        ExtTy::SliceMut(..) if shared.is_some() => conv.push(format!("__m{i}.as_mut_slice()")),
                         ExtTy::SliceMut(..) => conv.push(format!("&mut __m{i}[..]")),
+                        ExtTy::CArray(_, _, len) if shared.is_some() => conv.push(format!("__m{i}.as_mut_slice().as_mut_ptr(), __m{i}.as_slice().len() as {len}")),
                         ExtTy::CArray(_, _, len) => conv.push(format!("__m{i}.as_mut_ptr(), __m{i}.len() as {len}")),
                         _ => unreachable!(),
                     }
@@ -259,14 +278,45 @@ impl FnEmitter<'_, '_> {
                     if t == Ty::Obj {
                         // A Python sequence (list, numpy array): `obj[:] = values`.
                         let boxed = crate::boxed(&back, el.ty());
-                        write!(post, "{{ let mut __b{i} = Vec::new(); for __y{i} in __m{i} {{ __b{i}.push({boxed}); }} rt::py::set_all(&__l{i}, __b{i})?; }} ").unwrap();
+                        let write_back = format!("{{ let mut __b{i} = Vec::new(); for __y{i} in __m{i} {{ __b{i}.push({boxed}); }} rt::py::set_all(&__l{i}, __b{i})?; }} ");
+                        if shared.is_some() {
+                            // A buffer was changed in place: only a copy is written back.
+                            write!(post, "if let rt::py::SliceArg::Copy(__m{i}) = __m{i} {{ {write_back}}} ").unwrap();
+                        } else {
+                            write!(post, "{write_back}").unwrap();
+                        }
                     } else {
                         write!(post, "{{ let mut __b{i} = Vec::new(); for __y{i} in __m{i} {{ __b{i}.push({back}); }} __l{i}.clear(); __l{i}.extend(__b{i}); }} ").unwrap();
                     }
                 }
+                ExtTy::CArray(el, false, len) if t == Ty::Obj && buf_elem(el).is_some() => {
+                    let rty = buf_elem(el).unwrap();
+                    write!(pre, "let __l{i} = {c}; let __m{i} = rt::py::slice_arg::<{rty}>(&__l{i}, false, || Ok({}))?; ", self.conv_in(&format!("__l{i}.clone()"), t, &ExtTy::Vec(el.clone()))).unwrap();
+                    conv.push(format!("__m{i}.as_slice().as_ptr(), __m{i}.as_slice().len() as {len}"));
+                }
                 ExtTy::CArray(el, false, len) => {
                     write!(pre, "let __m{i}: Vec<{}> = {}; ", el.rust(), self.conv_in(&c, t, &ExtTy::Vec(el.clone()))).unwrap();
                     conv.push(format!("__m{i}.as_ptr(), __m{i}.len() as {len}"));
+                }
+                // `&[T]` and `&[u8]` from a Python buffer: borrowed, not copied.
+                ExtTy::Slice(el) if t == Ty::Obj && buf_elem(el).is_some() => {
+                    let rty = buf_elem(el).unwrap();
+                    write!(pre, "let __l{i} = {c}; let __m{i} = rt::py::slice_arg::<{rty}>(&__l{i}, false, || Ok({}))?; ", self.conv_in(&format!("__l{i}.clone()"), t, &ExtTy::Vec(el.clone()))).unwrap();
+                    conv.push(format!("__m{i}.as_slice()"));
+                }
+                ExtTy::Bytes(pass) if t == Ty::Obj && *pass != Pass::Mut => {
+                    let vec_form = self.conv_in(&format!("__l{i}.clone()"), t, &ExtTy::Bytes(Pass::Value));
+                    if *pass == Pass::Value {
+                        conv.push(format!("{{ let __l{i} = {c}; rt::py::slice_arg::<u8>(&__l{i}, false, || Ok({vec_form}))?.into_vec() }}"));
+                    } else {
+                        write!(pre, "let __l{i} = {c}; let __m{i} = rt::py::slice_arg::<u8>(&__l{i}, false, || Ok({vec_form}))?; ").unwrap();
+                        conv.push(format!("__m{i}.as_slice()"));
+                    }
+                }
+                ExtTy::Vec(el) if t == Ty::Obj && buf_elem(el).is_some() => {
+                    let rty = buf_elem(el).unwrap();
+                    let vec_form = self.conv_in(&format!("__l{i}.clone()"), t, p);
+                    conv.push(format!("{{ let __l{i} = {c}; rt::py::slice_arg::<{rty}>(&__l{i}, false, || Ok({vec_form}))?.into_vec() }}"));
                 }
                 ExtTy::CFn(ps, r) => {
                     uses_callbacks = true;

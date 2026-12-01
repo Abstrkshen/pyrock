@@ -36,6 +36,12 @@ pub fn dump_ast_source() -> &'static str {
 
 /// Load `path` and everything it imports natively.
 pub fn parse_file(path: &str, python: &str, mode: Mode) -> Result<ParseOutput, String> {
+    parse_file_with(path, python, mode, &[])
+}
+
+/// Like [`parse_file`], with modules (file path, reason) the host found it can't
+/// compile (hybrid): they run through CPython instead of being loaded natively.
+pub fn parse_file_with(path: &str, python: &str, mode: Mode, forced: &[(String, String)]) -> Result<ParseOutput, String> {
     let entry = PathBuf::from(path);
     let root_dir = entry
         .parent()
@@ -43,17 +49,17 @@ pub fn parse_file(path: &str, python: &str, mode: Mode) -> Result<ParseOutput, S
         .unwrap_or(Path::new("."))
         .canonicalize()
         .map_err(|e| format!("{path}: {e}"))?;
-    load(path, root_dir, python, None, mode)
+    load(path, root_dir, python, None, mode, forced)
 }
 
 /// Compile one file whose AST was already produced by `dump_ast.py` (its JSON
 /// output). Nothing is read from disk: every import goes to CPython.
 pub fn parse_ast_json(file_name: &str, ast_json: &str, mode: Mode) -> Result<ParseOutput, String> {
     let json: Value = serde_json::from_str(ast_json).map_err(|e| format!("bad AST JSON: {e}"))?;
-    load(file_name, PathBuf::from("."), "", Some(json), mode)
+    load(file_name, PathBuf::from("."), "", Some(json), mode, &[])
 }
 
-fn load(path: &str, root_dir: PathBuf, python: &str, preparsed: Option<Value>, mode: Mode) -> Result<ParseOutput, String> {
+fn load(path: &str, root_dir: PathBuf, python: &str, preparsed: Option<Value>, mode: Mode, forced: &[(String, String)]) -> Result<ParseOutput, String> {
     let entry = PathBuf::from(path);
     let mut ld = Loader {
         python: python.into(),
@@ -63,6 +69,9 @@ fn load(path: &str, root_dir: PathBuf, python: &str, preparsed: Option<Value>, m
         units: vec![],
         unit_funcs: vec![],
         unit_by_path: HashMap::new(),
+        failed_units: HashSet::new(),
+        forced: forced.iter().map(|(p, r)| (Path::new(p).canonicalize().unwrap_or_else(|_| PathBuf::from(p)), r.clone())).collect(),
+        forced_reported: HashSet::new(),
         loading: HashSet::new(),
         externs: vec![],
         extern_by_path: HashMap::new(),
@@ -123,6 +132,11 @@ struct Loader {
     units: Vec<Unit>,
     unit_funcs: Vec<HashMap<String, FuncId>>,
     unit_by_path: HashMap<PathBuf, usize>,
+    /// Units that couldn't be compiled (hybrid: imported through CPython instead).
+    failed_units: HashSet<usize>,
+    /// Modules the host found it can't compile: path -> why. They run through CPython.
+    forced: HashMap<PathBuf, String>,
+    forced_reported: HashSet<PathBuf>,
     loading: HashSet<PathBuf>,
     externs: Vec<ExternModule>,
     extern_by_path: HashMap<PathBuf, usize>,
@@ -1073,7 +1087,13 @@ impl<'l> Lowerer<'l> {
         let py = self.dir.join(format!("{name}.py"));
         if py.exists() {
             let canon = py.canonicalize().unwrap_or(py.clone());
+            if self.forced_fallback(&canon, name, &py, sp) {
+                return None;
+            }
             if let Some(&u) = self.ld.unit_by_path.get(&canon) {
+                if self.ld.failed_units.contains(&u) {
+                    return None;
+                }
                 if self.ld.loading.contains(&canon) {
                     self.err("P145", sp, format!("circular import of `{name}` is not supported natively"));
                 }
@@ -1083,6 +1103,9 @@ impl<'l> Lowerer<'l> {
             let (uid, diags) = self.ld.load_unit(&py, name, &display);
             let failed = uid.is_none() || diags.iter().any(|d| d.severity == Severity::Error);
             if failed && self.ld.mode == Mode::Hybrid {
+                if let Some(u) = uid {
+                    self.ld.failed_units.insert(u);
+                }
                 let first = diags.iter().find(|d| d.severity == Severity::Error).map(|d| d.render(&display)).unwrap_or_default();
                 self.diags.push(
                     Diagnostic::warning("P220", sp, format!("`{name}.py` cannot be compiled natively; importing it through CPython"))
@@ -1178,6 +1201,12 @@ impl<'l> Lowerer<'l> {
             let level = st["level"].as_u64().unwrap_or(0) as usize;
             let module = st["module"].as_str().unwrap_or("").to_string();
             let parts: Vec<String> = if module.is_empty() { vec![] } else { module.split('.').map(String::from).collect() };
+            // The absolute name of a relative import's package, for a CPython import of it.
+            let abs_module: Option<String> = if level > 0 {
+                self.relative_base(level).map(|base| if parts.is_empty() { base } else { format!("{base}.{}", parts.join(".")) })
+            } else {
+                None
+            };
             let target = if level > 0 || module.contains('.') || parts.first().is_some_and(|p| self.is_package(p)) {
                 match self.resolve_chain(&parts, level, sp) {
                     Some(chain) => {
@@ -1198,6 +1227,15 @@ impl<'l> Lowerer<'l> {
                         self.import_actions.insert(sp, vec![]);
                         return;
                     }
+                    None if level > 0 && self.ld.mode == Mode::Hybrid => {
+                        // The target runs through CPython under its absolute name, as
+                        // CPython itself resolves it (P220 was reported when it failed).
+                        if abs_module.is_none() {
+                            self.unsupported(sp, "relative import outside a package", "CPython raises ImportError: attempted relative import with no known parent package");
+                            return;
+                        }
+                        None
+                    }
                     None if level > 0 => {
                         self.unsupported(sp, "relative import of a module that isn't compiled natively", "the package's modules must be next to each other as .py files");
                         return;
@@ -1212,6 +1250,8 @@ impl<'l> Lowerer<'l> {
                 t
             };
             let module = if module.is_empty() { ".".repeat(level) } else { module };
+            // What a CPython `from ... import` imports: the absolute name for a relative import.
+            let cpython_module = abs_module.clone().unwrap_or_else(|| module.clone());
             for alias in arr(st, "names") {
                 let attr = sstr(alias, "name").to_string();
                 let bind = alias["asname"].as_str().unwrap_or(&attr).to_string();
@@ -1245,6 +1285,18 @@ impl<'l> Lowerer<'l> {
                             actions.push(ImportAction::Unit(self.ld.units[s].init));
                             self.bindings.insert(bind, Binding::Unit(s));
                         }
+                        // Hybrid: a submodule that runs through CPython, or a name CPython
+                        // resolves at run time (warned here; a missing one raises ImportError).
+                        None if self.ld.mode == Mode::Hybrid && abs_module.is_some() => {
+                            self.diags.push(Diagnostic::warning(
+                                "P220",
+                                sp,
+                                format!("`{attr}` of `{cpython_module}` is imported through CPython (no native definition found)"),
+                            ));
+                            let slot = self.add_slot(&bind, SlotKind::From { module: cpython_module.clone(), attr: attr.clone() });
+                            actions.push(ImportAction::Py(slot));
+                            self.bindings.insert(bind, Binding::Slot(slot));
+                        }
                         None => self.err("P140", sp, format!("`{module}` has no function, class or module-level variable `{attr}`")),
                     },
                     Some(Binding::Extern(e)) if e != usize::MAX => match self.ld.externs[e].funcs.iter().position(|f| f.name == attr) {
@@ -1260,14 +1312,14 @@ impl<'l> Lowerer<'l> {
                     },
                     Some(_) => {}
                     None => {
-                        let slot = self.add_slot(&bind, SlotKind::From { module: module.clone(), attr: attr.clone() });
+                        let slot = self.add_slot(&bind, SlotKind::From { module: cpython_module.clone(), attr: attr.clone() });
                         actions.push(ImportAction::Py(slot));
                         self.bindings.insert(bind, Binding::Slot(slot));
                     }
                 }
             }
             if target.is_none() {
-                self.record(&module, "cpython", None, None);
+                self.record(&cpython_module, "cpython", None, None);
             }
         }
         // A unit still loading (circular import, already reported) has no init yet.
@@ -1534,11 +1586,41 @@ impl<'l> Lowerer<'l> {
         name.map(|n| (self.dir.clone(), n))
     }
 
+    /// A module the host forced to CPython: reported once, then `true` (the caller
+    /// treats the module as not native).
+    fn forced_fallback(&mut self, canon: &Path, qual: &str, path: &Path, sp: Span) -> bool {
+        let Some(why) = self.ld.forced.get(canon).cloned() else {
+            return false;
+        };
+        if self.ld.forced_reported.insert(canon.to_path_buf()) {
+            self.diags.push(Diagnostic::warning("P220", sp, format!("`{qual}` cannot be compiled natively; importing it through CPython")).note(format!("first blocker: {why}")));
+            self.record(qual, "python (CPython fallback)", Some(path), Some(why));
+        }
+        true
+    }
+
+    /// The absolute dotted name of the package `level` dots up from this unit
+    /// (`.` is the unit's own package): the base of a CPython import of a
+    /// relative import's target. `None` outside a package or above its top.
+    fn relative_base(&self, level: usize) -> Option<String> {
+        let (_, mut name) = self.own_package()?;
+        for _ in 1..level {
+            name = name.rsplit_once('.')?.0.to_string();
+        }
+        Some(name)
+    }
+
     /// The unit of a package's or module's file, loading it if needed
     /// (`None`: imported through CPython instead, P220).
     fn module_unit(&mut self, path: &Path, qual: &str, sp: Span) -> Option<usize> {
         let canon = path.canonicalize().unwrap_or(path.to_path_buf());
+        if self.forced_fallback(&canon, qual, path, sp) {
+            return None;
+        }
         if let Some(&u) = self.ld.unit_by_path.get(&canon) {
+            if self.ld.failed_units.contains(&u) {
+                return None;
+            }
             // Still loading: a package whose `__init__` imports its own
             // submodules is already (partly) initialised, as in CPython.
             return Some(u);
@@ -1547,6 +1629,9 @@ impl<'l> Lowerer<'l> {
         let (uid, diags) = self.ld.load_unit(path, qual, &display);
         let failed = uid.is_none() || diags.iter().any(|d| d.severity == Severity::Error);
         if failed && self.ld.mode == Mode::Hybrid {
+            if let Some(u) = uid {
+                self.ld.failed_units.insert(u);
+            }
             let first = diags.iter().find(|d| d.severity == Severity::Error).map(|d| d.render(&display)).unwrap_or_default();
             self.diags.push(
                 Diagnostic::warning("P220", sp, format!("`{qual}` cannot be compiled natively; importing it through CPython"))
@@ -3159,6 +3244,9 @@ impl<'l> Lowerer<'l> {
             };
             let mut names = HashSet::new();
             scan_names(&g["target"], &mut names);
+            // Sorted: the temporaries' numbers (and so the generated code) must not depend on hash order.
+            let mut names: Vec<String> = names.into_iter().collect();
+            names.sort();
             let mut scope = HashMap::new();
             for n in names {
                 self.tmp += 1;

@@ -2033,11 +2033,29 @@ impl<'a, 'p> FnEmitter<'a, 'p> {
                 write!(code, "rt::py::call_dyn(&{}, __a, __k)? }}", borrow(&f)).unwrap();
                 code
             }
+            // `o.m(args)` on a Python object: one method call (CPython's own fast path), with no
+            // bound method object built per call. Python looks `m` up before evaluating the
+            // arguments, so only arguments with no effects (locals, constants) take this path.
+            ExprKind::CallObj { func, args, kwargs }
+                if kwargs.is_empty()
+                    && args.len() <= 8
+                    && matches!(&func.kind, ExprKind::GetAttr { .. })
+                    && args.iter().all(|a| matches!(a.kind, ExprKind::Local(_) | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::NoneLit)) =>
+            {
+                let ExprKind::GetAttr { obj, name } = &func.kind else { unreachable!() };
+                let o = self.obj(obj);
+                let a: Vec<String> = args.iter().map(|x| self.obj(x)).collect();
+                format!("rt::py::call_method_fast(&{}, {name:?}, [{}])?", borrow(&o), a.join(", "))
+            }
             ExprKind::CallObj { func, args, kwargs } => {
                 let f = self.obj(func);
                 let a: Vec<String> = args.iter().map(|x| self.obj(x)).collect();
-                let k: Vec<String> = kwargs.iter().map(|(n, x)| format!("({n:?}, {})", self.obj(x))).collect();
-                format!("rt::py::call(&{}, vec![{}], vec![{}])?", borrow(&f), a.join(", "), k.join(", "))
+                if kwargs.is_empty() && a.len() <= 8 {
+                    format!("rt::py::call_fast(&{}, [{}])?", borrow(&f), a.join(", "))
+                } else {
+                    let k: Vec<String> = kwargs.iter().map(|(n, x)| format!("({n:?}, {})", self.obj(x))).collect();
+                    format!("rt::py::call(&{}, vec![{}], vec![{}])?", borrow(&f), a.join(", "), k.join(", "))
+                }
             }
             ExprKind::List(_) | ExprKind::Tuple(_) | ExprKind::Dict(_) | ExprKind::Set(_) => self.literal(e, t),
             ExprKind::Unpack { value, n, star } => self.unpack(value, *n, *star, t),

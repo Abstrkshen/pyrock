@@ -367,3 +367,53 @@ fn relative_python_path() {
     let run = Command::new(&exe).output().unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
+
+/// `pyrock.toml` with `[run] compile = "auto"`: a program that would mostly call into CPython
+/// runs in the interpreter (no Cargo), a native one is compiled, a command-line flag wins over
+/// the file, and a misspelt key is an error.
+#[test]
+fn config_compile_auto() {
+    let dir = root().join("target/pyrock-tests/config-auto");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("pyrock.toml"), "[run]\ncompile = \"auto\"\n").unwrap();
+    let bridged = dir.join("bridged.py");
+    std::fs::write(&bridged, "import json\n\n\ndef total(n):\n    d = json.loads('{\"a\": 2}')\n    t = 0\n    for i in range(n):\n        t += d[\"a\"]\n    return t\n\n\nprint(total(1000))\n").unwrap();
+    let native = dir.join("native.py");
+    std::fs::write(&native, "def f(n):\n    s = 0\n    for i in range(n):\n        s += i * i\n    return s\n\n\nprint(f(100))\n").unwrap();
+    let run = |file: &Path, cargo_ok: bool, extra: &[&str]| {
+        let mut c = pyrock();
+        c.arg("run").arg(file).args(extra);
+        if !cargo_ok {
+            c.env("CARGO", "false");
+        }
+        c.output().unwrap()
+    };
+    let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+
+    // Mostly bridged: runs in the interpreter, never calls Cargo, says why once.
+    let first = run(&bridged, false, &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert_eq!(text(&first.stdout), "2000\n");
+    assert!(text(&first.stderr).contains("compile natively, below min-native-share"), "{}", text(&first.stderr));
+    assert!(!dir.join(".pyrock/bridged/bridged").exists(), "no executable is built");
+    let again = run(&bridged, false, &[]);
+    assert!(again.status.success());
+    assert_eq!(text(&again.stdout), "2000\n");
+    assert_eq!(text(&again.stderr), "", "the cached decision is silent");
+
+    // The flag wins over the file: `--compile always` builds (Cargo disabled: the build fails).
+    assert!(!run(&bridged, false, &["--compile", "always"]).status.success());
+
+    // Native: compiled.
+    let n = run(&native, true, &[]);
+    assert!(n.status.success(), "{}", text(&n.stderr));
+    assert_eq!(text(&n.stdout), "328350\n");
+    assert!(dir.join(".pyrock/native/native").exists(), "a native program is compiled");
+
+    // A misspelt key is reported, not ignored.
+    std::fs::write(dir.join("pyrock.toml"), "[run]\ncompile = \"auto\"\nmin-native-shar = 0.5\n").unwrap();
+    let bad = run(&native, true, &[]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(text(&bad.stderr).contains("unknown field `min-native-shar`"), "{}", text(&bad.stderr));
+}

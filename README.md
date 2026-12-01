@@ -114,13 +114,38 @@ Options:
 | `--mode native-only` | Every boundary is an error instead. The executable doesn't link libpython and needs no Python to run |
 | `--release` | Optimized build (Cargo's release profile) |
 | `--fast-float` | `x ** 2` and `x ** 3` on floats become multiplications instead of calls to the C library's `pow`. Faster (8.4x CPython instead of 4.6x on a game simulation), but the last bit can differ from CPython: on glibc, `pow(x, 2)` and `x * x` disagree for about 0.06% of inputs. Overflow still raises. Recorded as `float_semantics` in `pyrock-report.json` |
-| `--python PATH` | The interpreter used to parse, to embed, and whose `sys.path` the program sees. Pass a virtualenv's `python` to use its packages |
+| `--python PATH` | The interpreter used to parse, to embed, and whose `sys.path` the program sees. Pass a virtualenv's `python` to use its packages. The binary loads that interpreter's own `libpython` (an rpath is recorded when it isn't in a system folder). Code that runs in CPython is ~20% faster with a PGO/LTO-built interpreter such as uv's or python-build-standalone's than with Debian/Ubuntu's `libpython3.x.so` |
 | `--out DIR` | Where `emit`/`build` write the Cargo project (default `.pyrock/<name>/` next to the source) |
+| `--compile auto` | `run`: compile the program only if at least `--min-native-share` (default 0.5) of its functions compile natively; otherwise run it with the interpreter (`python file.py`). Code that mostly calls into CPython (Markdown, tabulate) gets no faster compiled and can get slower, so this never makes a program slower than CPython. The decision is cached like a build. Default `--compile always` |
+| `--min-native-share X` | `run --compile auto`: the share of functions (0 to 1) that must be native |
 | `--target T` | `build` for a Rust target triple. `wasm32-wasip1` makes a `.wasm` file for a WASI runtime (wasmtime, Node, a browser shim like the playground's); the program must pass `--mode native-only`, and generators aren't supported there. Needs `rustup target add T` |
 | `--format json` | `explain` as JSON, for tools |
 | `--runs N` | `bench`: runs of each program (default 5); the median is reported |
 | `--min-speedup X` | `bench`: exit 1 unless the native build is at least X times faster (for CI) |
 | `--hardware` | `bench`: also print the CPU model |
+
+**`pyrock.toml`.** Put defaults for a project in a `pyrock.toml` in the program's folder or
+any parent folder (the nearest one applies, as with `Cargo.toml`). Flags on the command line
+win over it, and an unknown key is an error, not ignored.
+
+```toml
+python = ".venv/bin/python"   # --python (relative to this file)
+mode = "hybrid"               # --mode
+fast-float = false            # --fast-float
+release = true                # --release for build/run/emit
+
+[run]
+compile = "auto"              # --compile: "always" (default) or "auto"
+min-native-share = 0.5        # --min-native-share
+```
+
+With `compile = "auto"`, `pyrock run` analyzes the program once (no Cargo) and runs it in the
+interpreter when too little of it compiles natively, printing one line that says so; later
+runs reuse that decision until a source file changes:
+
+```
+pyrock: running app.py in python3: 0 of 1 functions compile natively, below min-native-share = 0.5 ([run] compile = "auto" in /path/pyrock.toml)
+```
 
 **What you get.** `.pyrock/<name>/` holds the generated `Cargo.toml` and `src/main.rs`
 (readable Rust, one function per specialization, each with a comment pointing at its

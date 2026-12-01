@@ -9,6 +9,9 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 mod cache;
+mod config;
+
+use config::CompilePolicy;
 
 const USAGE: &str = "\
 pyrock — ahead-of-time Python → Rust compiler
@@ -41,6 +44,12 @@ OPTIONS:
   --out DIR         where the generated Cargo project goes (default: .pyrock/<name>)
   --target T        build: a Rust target triple, e.g. wasm32-wasip1 for WebAssembly
                     (native-only programs; run the .wasm with a WASI runtime)
+  --compile P       run: `always` (default) compiles every program; `auto` runs a
+                    program in the interpreter instead when compiling it wouldn't
+                    help (less than --min-native-share of its functions native)
+  --min-native-share X
+                    run --compile auto: the share of functions (0 to 1) that must
+                    compile natively (default: 0.5)
   --format F        explain output: text (default) or json
   --python PATH     interpreter used for parsing, embedding and the bench baseline
                     (default: python3)
@@ -48,6 +57,12 @@ OPTIONS:
   --min-speedup X   bench: fail unless the native build is at least X times faster
   --hardware        bench: also print the CPU model
   -h, --help        print this help
+
+CONFIG:
+  pyrock.toml in the program's folder or a parent folder sets defaults for
+  python, mode, fast-float, release and [run] compile / min-native-share;
+  flags on the command line win. See the README.
+
   -V, --version     print the version
 
 Docs: https://github.com/Abstrkshen/pyrock
@@ -70,6 +85,10 @@ struct Opts {
     export: Vec<String>,
     export_all: bool,
     passthrough: Vec<String>,
+    compile: CompilePolicy,
+    min_native_share: f64,
+    /// The `pyrock.toml` that was applied, if any.
+    config: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -103,18 +122,41 @@ fn parse_args() -> Result<Opts, String> {
         export: vec![],
         export_all: false,
         passthrough: vec![],
+        compile: CompilePolicy::Always,
+        min_native_share: 0.5,
+        config: None,
     };
+    // Flags given on the command line; `pyrock.toml` fills in the others.
+    let mut given: Vec<&'static str> = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--out" => o.out = Some(args.next().ok_or("--out needs a value")?.into()),
             "--format" => o.format = args.next().ok_or("--format needs a value")?,
-            "--release" => o.release = true,
-            "--python" => o.python = args.next().ok_or("--python needs a value")?,
+            "--release" => {
+                o.release = true;
+                given.push("release");
+            }
+            "--python" => {
+                o.python = args.next().ok_or("--python needs a value")?;
+                given.push("python");
+            }
+            "--compile" => {
+                o.compile = config::parse_policy(&args.next().ok_or("--compile needs a value")?)?;
+                given.push("compile");
+            }
+            "--min-native-share" => {
+                let v: f64 = args.next().ok_or("--min-native-share needs a value")?.parse().map_err(|_| "--min-native-share needs a number")?;
+                o.min_native_share = config::parse_share(v)?;
+                given.push("min-native-share");
+            }
             "--runs" => o.runs = args.next().ok_or("--runs needs a value")?.parse().ok().filter(|&n| n > 0).ok_or("--runs needs a positive number")?,
             "--min-speedup" => o.min_speedup = Some(args.next().ok_or("--min-speedup needs a value")?.parse().map_err(|_| "--min-speedup needs a number")?),
             "--hardware" => o.hardware = true,
             "--no-wait" => o.no_wait = true,
-            "--fast-float" => o.fast_float = true,
+            "--fast-float" => {
+                o.fast_float = true;
+                given.push("fast-float");
+            }
             "--export-all" => o.export_all = true,
             "--export" => o.export.extend(args.next().ok_or("--export needs a value")?.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty())),
             "--target" => o.target = Some(args.next().ok_or("--target needs a value")?),
@@ -133,7 +175,8 @@ fn parse_args() -> Result<Opts, String> {
                     Some("hybrid") => Mode::Hybrid,
                     Some("native-only") => Mode::NativeOnly,
                     other => return Err(format!("unknown mode {other:?}")),
-                }
+                };
+                given.push("mode");
             }
             "--" => o.passthrough.extend(args.by_ref()),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`\n\n{USAGE}")),
@@ -147,6 +190,28 @@ fn parse_args() -> Result<Opts, String> {
     }
     if o.file.is_empty() {
         return Err(format!("missing input file\n\n{USAGE}"));
+    }
+    if let Some(path) = config::find(Path::new(&o.file)) {
+        let c = config::load(&path)?;
+        if let (Some(p), false) = (c.python, given.contains(&"python")) {
+            o.python = p;
+        }
+        if let (Some(m), false) = (c.mode, given.contains(&"mode")) {
+            o.mode = if m == "native-only" { Mode::NativeOnly } else { Mode::Hybrid };
+        }
+        if let (Some(f), false) = (c.fast_float, given.contains(&"fast-float")) {
+            o.fast_float = f;
+        }
+        if let (Some(r), false) = (c.release, given.contains(&"release")) {
+            o.release = r;
+        }
+        if let (Some(p), false) = (c.run.compile, given.contains(&"compile")) {
+            o.compile = config::parse_policy(&p)?;
+        }
+        if let (Some(v), false) = (c.run.min_native_share, given.contains(&"min-native-share")) {
+            o.min_native_share = v;
+        }
+        o.config = Some(path);
     }
     if o.cmd == "lib" {
         if o.export.is_empty() && !o.export_all {
@@ -273,6 +338,30 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
     // An unchanged program starts its last build without parsing anything.
     if o.cmd == "run" && o.target.is_none() {
         let out_dir = o.out.clone().unwrap_or_else(|| default_out(&o.file));
+        if o.compile == CompilePolicy::Auto {
+            let key = verdict_key(o);
+            // Decided before and nothing changed: straight to the interpreter.
+            if cache::lookup_python(&out_dir, &cache_settings(o), &key) {
+                return run_in_python(o);
+            }
+            if cache::lookup(&out_dir, &cache_settings(o)).is_none() {
+                if let Some(v) = analyze(o, &[])? {
+                    if !v.worth_compiling(o.min_native_share) {
+                        cache::store_python(&out_dir, &cache_settings(o), &key, &v.sources);
+                        eprintln!(
+                            "pyrock: running {} in {}: {} of {} functions compile natively, below min-native-share = {} ({})",
+                            o.file,
+                            o.python,
+                            v.native,
+                            v.native + v.bridged,
+                            o.min_native_share,
+                            o.config.as_ref().map(|c| format!("[run] compile = \"auto\" in {}", c.display())).unwrap_or_else(|| "--compile auto".into())
+                        );
+                        return run_in_python(o);
+                    }
+                }
+            }
+        }
         if let Some(exe) = cache::lookup(&out_dir, &cache_settings(o)) {
             return exec(&exe, &o.passthrough);
         }
@@ -280,14 +369,100 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
             return run_while_building(o, &out_dir);
         }
     }
-    let parsed = pyrock_frontend::parse_file(&o.file, &o.python, o.mode)?;
+    run_forced(o, &file_name, &[])
+}
+
+/// What `--compile auto` decides from: how much of the program compiles natively.
+struct Verdict {
+    /// Functions (module bodies excluded) compiled to native code with no CPython calls.
+    native: usize,
+    /// Functions that call into CPython.
+    bridged: usize,
+    uses_python: bool,
+    /// Files the decision depends on (for the cache).
+    sources: Vec<PathBuf>,
+}
+
+impl Verdict {
+    fn worth_compiling(&self, min_share: f64) -> bool {
+        if !self.uses_python {
+            return true;
+        }
+        let total = self.native + self.bridged;
+        self.native > 0 && self.native as f64 >= min_share * total as f64
+    }
+}
+
+/// The settings a cached `--compile auto` decision depends on beyond the build's own.
+fn verdict_key(o: &Opts) -> String {
+    format!("compile=auto min-native-share={}", o.min_native_share)
+}
+
+/// Parse and type the program (no Cargo) and count native and bridged functions, with the
+/// same fallback of modules with inference errors as `run_forced`. `None` when the program
+/// has errors (the normal path reports them).
+fn analyze(o: &Opts, forced: &[(String, String)]) -> Result<Option<Verdict>, String> {
+    let parsed = pyrock_frontend::parse_file_with(&o.file, &o.python, o.mode, forced)?;
+    let Some(module) = parsed.module else { return Ok(None) };
+    if has_errors(&parsed.diagnostics) {
+        return Ok(None);
+    }
+    let prog = specialize(&module, o.mode);
+    let (plan, plan_diags) = plan(&prog);
+    let mut diags = prog.diagnostics.clone();
+    diags.extend(plan_diags);
+    if has_errors(&diags) {
+        if o.mode == Mode::Hybrid && forced.len() < 200 {
+            let mut more = forced.to_vec();
+            for d in diags.iter().filter(|d| d.severity == Severity::Error && d.span.unit != 0) {
+                let Some(unit) = module.units.get(d.span.unit as usize) else { continue };
+                if more.iter().all(|(p, _)| *p != unit.path) {
+                    more.push((unit.path.clone(), d.render(&unit.path)));
+                }
+            }
+            if more.len() > forced.len() {
+                return analyze(o, &more);
+            }
+        }
+        return Ok(None);
+    }
+    let (mut native, mut bridged) = (0, 0);
+    for e in plan.entries.iter().skip(1).filter(|e| !e.function.starts_with("<module")) {
+        if e.tier == pyrock_analysis::Tier::Native {
+            native += 1;
+        } else {
+            bridged += 1;
+        }
+    }
+    let mut sources: Vec<PathBuf> = module.files().into_iter().map(PathBuf::from).collect();
+    sources.extend(forced.iter().map(|(p, _)| PathBuf::from(p)));
+    for x in &module.externs {
+        sources.push(PathBuf::from(&x.path));
+        sources.extend(x.header.iter().map(PathBuf::from));
+    }
+    Ok(Some(Verdict { native, bridged, uses_python: plan.uses_python, sources }))
+}
+
+/// `python file.py args...`, replacing this process.
+fn run_in_python(o: &Opts) -> Result<ExitCode, String> {
+    let mut args = vec![o.file.clone()];
+    args.extend(o.passthrough.iter().cloned());
+    exec(Path::new(&o.python), &args)
+}
+
+/// The pipeline for `run`/`check`/...: `forced` are modules (file, reason) that run through
+/// CPython. Hybrid: a module whose code can't be typed natively (an error found by inference,
+/// not by the frontend) must not fail the program, so its errors force it into CPython and the
+/// program is compiled again.
+fn run_forced(o: &Opts, file_name: &str, forced: &[(String, String)]) -> Result<ExitCode, String> {
+    let parsed = pyrock_frontend::parse_file_with(&o.file, &o.python, o.mode, forced)?;
     let Some(module) = parsed.module else {
         print_diags(&[o.file.clone()], &parsed.diagnostics);
         return Ok(ExitCode::from(1));
     };
     let files = explain::display_files(&module);
     if o.cmd == "bench" {
-        return bench(o, &file_name);
+        return bench(o, file_name);
     }
     let mut diagnostics = parsed.diagnostics;
     // Inference needs a well-formed HIR; stop early on frontend errors.
@@ -300,6 +475,19 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
         diagnostics.extend(plan_diags);
         Some(Compiled { prog, plan, diagnostics: diagnostics.clone() })
     };
+    if o.mode == Mode::Hybrid && has_errors(&diagnostics) && forced.len() < 200 {
+        let mut more = forced.to_vec();
+        for d in diagnostics.iter().filter(|d| d.severity == Severity::Error && d.span.unit != 0) {
+            let Some(unit) = module.units.get(d.span.unit as usize) else { continue };
+            if more.iter().all(|(p, _)| *p != unit.path) {
+                more.push((unit.path.clone(), d.render(&unit.path)));
+            }
+        }
+        if more.len() > forced.len() {
+            drop(compiled);
+            return run_forced(o, file_name, &more);
+        }
+    }
 
     match o.cmd.as_str() {
         "check" => {
@@ -343,7 +531,7 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
                 }
             }
             let out_dir = o.out.clone().unwrap_or_else(|| default_out(&o.file));
-            write_project(o, &parsed.python_version, &module, &c, &out_dir, &file_name)?;
+            write_project(o, &parsed.python_version, &module, &c, &out_dir, file_name)?;
             if o.cmd == "emit" {
                 println!("wrote {}", out_dir.display());
                 return Ok(ExitCode::SUCCESS);
@@ -370,7 +558,7 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
                 return Ok(ExitCode::from(1));
             }
             let c = compiled.unwrap();
-            lib(o, &module, &c, &file_name)
+            lib(o, &module, &c, file_name)
         }
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }
@@ -619,6 +807,24 @@ fn python_framework_prefix(python: &str) -> Option<String> {
     (!p.is_empty()).then_some(p)
 }
 
+/// The folder of the build interpreter's shared libpython when the dynamic loader wouldn't
+/// find it by itself (a python-build-standalone/uv/pyenv/conda install, not the system's).
+/// Without an rpath the binary, compiled against that interpreter, would load the system's
+/// `libpython3.x.so` instead: another build (Debian's is not PGO-optimized and runs Python
+/// code ~20% slower) and possibly another patch release.
+fn python_private_libdir(python: &str) -> Option<String> {
+    let out = Command::new(python)
+        .args(["-c", "import sysconfig as s; print(s.get_config_var('Py_ENABLE_SHARED') or 0); print(s.get_config_var('LIBDIR') or '')"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut lines = text.lines();
+    let shared = lines.next()?.trim() == "1";
+    let dir = lines.next()?.trim().to_string();
+    let system = ["/usr/lib", "/lib", "/usr/lib64", "/lib64"].iter().any(|d| dir == *d || dir.starts_with(&format!("{d}/")));
+    (shared && !dir.is_empty() && !system && Path::new(&dir).is_dir()).then_some(dir)
+}
+
 fn write_project(o: &Opts, py: &str, module: &pyrock_ir::Module, c: &Compiled, out: &Path, file_name: &str) -> Result<(), String> {
     let py_paths = if c.plan.uses_python { python_paths(&o.python, &module.root_dir) } else { vec![] };
     let emitted = pyrock_codegen_rust::emit_with(&c.prog, &c.plan, file_name, &py_paths, pyrock_codegen_rust::EmitOptions { fast_float: o.fast_float, ..Default::default() });
@@ -628,13 +834,21 @@ fn write_project(o: &Opts, py: &str, module: &pyrock_ir::Module, c: &Compiled, o
     // macOS framework Pythons (Xcode's /usr/bin/python3) are linked as
     // `@rpath/Python3.framework/...`: the binary needs an rpath to the folder
     // that holds the framework.
-    let framework_prefix = if c.plan.uses_python && cfg!(target_os = "macos") { python_framework_prefix(&o.python) } else { None };
+    let framework_prefix = if !c.plan.uses_python {
+        None
+    } else if cfg!(target_os = "macos") {
+        python_framework_prefix(&o.python)
+    } else if cfg!(target_os = "linux") {
+        python_private_libdir(&o.python)
+    } else {
+        None
+    };
     let mut build_rs = emitted.build_rs.clone();
     if let Some(prefix) = &framework_prefix {
         let line = format!("    println!(\"cargo:rustc-link-arg=-Wl,-rpath,{}\");\n", prefix.replace('\\', "\\\\").replace('"', "\\\""));
         build_rs = Some(match build_rs {
             Some(b) => b.replacen("fn main() {\n", &format!("fn main() {{\n{line}"), 1),
-            None => format!("// Generated by pyrock: links the macOS Python framework.\nfn main() {{\n{line}}}\n"),
+            None => format!("// Generated by pyrock: finds the build interpreter's libpython at run time.\nfn main() {{\n{line}}}\n"),
         });
     }
     let build_deps = if emitted.build_rs.is_some() { "\n[build-dependencies]\ncc = \"1\"\n" } else { "" };
