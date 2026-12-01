@@ -4,4 +4,5 @@ apps/markdown/markdown/
 vendor/
 corpus.md
 dataset.jsonl
+# autobench data, if BENCH_HOME is pointed here instead of ~/.autobench
 .autobench/

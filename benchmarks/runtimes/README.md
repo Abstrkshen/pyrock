@@ -28,14 +28,20 @@ Python-Markdown checkout (`MARKDOWN_SRC`, default `vendor/Python-Markdown`, git-
 `git clone https://github.com/Python-Markdown/markdown vendor/Python-Markdown`). Without one that
 record is skipped. Nothing is downloaded by the scripts.
 
+From the repository root, with autobench's default home (`~/.autobench`), so runs show up in
+`autobench ui --root .` started there:
+
 ```sh
-./prepare.sh                         # build every variant, check it against python3, write dataset.jsonl
-export BENCH_HOME=$PWD/.autobench    # autobench's runs and registry stay in this folder (git-ignored)
-autobench schema save --input schema-argv.json         # once: run a record's command line, no shell
-autobench environment save --input environment.json    # once: describe your machine (edit it first)
-autobench run start benchmark.json --repeats 5 --environment dev-linux-16cpu
-autobench run get <run-id> --json | python3 report.py  # per-program table with speedups
+benchmarks/runtimes/prepare.sh       # build every variant, check it against python3, write dataset.jsonl
+autobench schema save --input benchmarks/runtimes/schema-argv.json        # once: run a record's command line, no shell
+autobench environment save --input benchmarks/runtimes/environment.json   # once: describe your machine (edit it first)
+autobench run start benchmarks/runtimes/benchmark.json --repeats 5 --environment dev-linux-16cpu
+autobench run get <run-id> --json | python3 benchmarks/runtimes/report.py  # per-program table with speedups
+autobench ui --root .                # the runs, per-record outputs and machine load in the browser
 ```
+
+A run records the benchmark path it was given, and the UI resolves it against its `--root`:
+start runs and the UI from the same folder.
 
 Targets run one at a time (`concurrency: 1`), and `prepare.sh` warms the `--compile auto`
 cache, so the numbers are steady-state runs, including process start.
